@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Dataverse plugins run in a sandbox that hosts .NET Framework 4.6.2. That is not a
+    choice; it is the platform, and targeting anything else produces an assembly the
+    Plugin Registration Tool refuses.
+
+    Microsoft.NETFramework.ReferenceAssemblies supplies the targeting pack from NuGet, so
+    this project builds on a machine — or a Linux build agent — with no .NET Framework
+    developer pack installed. Without it, the build works on the developer's laptop and
+    fails on the agent, which is the least useful place to find out.
+  -->
+
+  <PropertyGroup>
+    <TargetFramework>net462</TargetFramework>
+    <RootNamespace>GrantFlow.Plugins</RootNamespace>
+    <AssemblyName>GrantFlow.Plugins</AssemblyName>
+    <Description>Dataverse plugin adapters. Business rules live in GrantFlow.Domain.</Description>
+
+    <!-- The sandbox loads a single assembly. Signing is required for registration. -->
+    <SignAssembly>false</SignAssembly>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CrmSdk.CoreAssemblies" Version="9.0.2.56" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <!--
+      The one project reference this assembly is allowed to have.
+
+      Plugins are deployed as a single assembly with no dependency resolution, so every
+      referenced library must be merged in at registration. Keeping that list to one
+      dependency-free netstandard2.0 library is what makes the deployment tractable.
+    -->
+    <ProjectReference Include="..\..\domain\GrantFlow.Domain\GrantFlow.Domain.csproj" />
+  </ItemGroup>
+
+</Project>

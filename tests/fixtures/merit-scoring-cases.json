@@ -1,0 +1,108 @@
+{
+  "$comment": [
+    "A contract shared by two implementations of the same calculation.",
+    "",
+    "The PCF scoring grid computes a reviewer's weighted total in the browser so the",
+    "number moves as they type. The plugin recomputes it server-side, because a value",
+    "a browser sent is not evidence of anything. Two implementations of one formula is",
+    "a duplication that has to exist — and duplications that have to exist are exactly",
+    "the ones that drift.",
+    "",
+    "Both GrantFlow.Domain.Tests/CrossLanguageContractTests.cs and",
+    "src/pcf/merit-score-matrix/src/scoring.contract.test.ts read this file. A change to",
+    "either implementation that moves a result fails a build in the other language.",
+    "",
+    "Weights are relative and are normalised by their sum, so the fixture avoids decimal",
+    "fractions that C# decimal and JavaScript double would represent differently and",
+    "argue about for reasons that have nothing to do with the formula.",
+    "",
+    "expectedWeighted is stated to four decimal places, rounded half away from zero."
+  ],
+  "roundingDecimals": 4,
+  "cases": [
+    {
+      "name": "equal weights, mixed scores",
+      "weights": [1, 1, 1],
+      "scores": [10, 5, 0],
+      "expectedWeighted": 5.0
+    },
+    {
+      "name": "the canonical 50/30/20 rubric",
+      "weights": [5, 3, 2],
+      "scores": [10, 5, 0],
+      "expectedWeighted": 6.5
+    },
+    {
+      "name": "two criteria",
+      "weights": [1, 1],
+      "scores": [7, 8],
+      "expectedWeighted": 7.5
+    },
+    {
+      "name": "single criterion",
+      "weights": [1],
+      "scores": [6],
+      "expectedWeighted": 6.0
+    },
+    {
+      "name": "double-weighted lead criterion",
+      "weights": [2, 1, 1],
+      "scores": [9, 6, 3],
+      "expectedWeighted": 6.75
+    },
+    {
+      "name": "top of the scale throughout",
+      "weights": [1, 1, 1, 1],
+      "scores": [10, 10, 10, 10],
+      "expectedWeighted": 10.0
+    },
+    {
+      "name": "bottom of the scale throughout",
+      "weights": [1, 1, 1],
+      "scores": [0, 0, 0],
+      "expectedWeighted": 0.0
+    },
+    {
+      "name": "heavily skewed weights",
+      "weights": [7, 2, 1],
+      "scores": [8, 4, 10],
+      "expectedWeighted": 7.4
+    },
+    {
+      "name": "a result that does not terminate, exercising the rounding contract",
+      "weights": [1, 2],
+      "scores": [5, 10],
+      "expectedWeighted": 8.3333
+    },
+    {
+      "name": "four criteria with a light tie-break dimension",
+      "weights": [3, 3, 3, 1],
+      "scores": [6, 7, 8, 9],
+      "expectedWeighted": 7.2
+    },
+    {
+      "name": "descending weights and scores",
+      "weights": [4, 3, 2, 1],
+      "scores": [10, 8, 6, 4],
+      "expectedWeighted": 8.0
+    },
+    {
+      "name": "half marks",
+      "weights": [1, 1],
+      "scores": [7.5, 8.5],
+      "expectedWeighted": 8.0
+    },
+    {
+      "name": "a repeating result from thirds",
+      "weights": [1, 1, 1],
+      "scores": [10, 10, 0],
+      "expectedWeighted": 6.6667
+    },
+    {
+      "name": "one dominant criterion",
+      "weights": [9, 1],
+      "scores": [3, 10],
+      "expectedWeighted": 3.7
+    }
+  ]
+}

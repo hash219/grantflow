@@ -1,0 +1,51 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2020", "DOM"],
+    "types": ["powerapps-component-framework"],
+
+    /*
+      Every strictness flag on, deliberately.
+
+      A PCF control receives its inputs from a platform that types them as loosely as it
+      can — nullable strings, optional bound values, untyped dataset records. Strict mode
+      is what turns "this value is sometimes null in production" into a compile error at
+      the point the assumption is made, rather than a blank grid a reviewer reports two
+      weeks later.
+
+      noUncheckedIndexedAccess is the one people push back on. It is also the one that
+      catches reading a criterion out of an array by index and assuming it exists — the
+      exact shape of this control's data access.
+    */
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "exactOptionalPropertyTypes": false,
+
+    "resolveJsonModule": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "skipLibCheck": true,
+    "sourceMap": true,
+    "outDir": "out"
+  },
+  "include": ["src/**/*.ts", "generated/**/*.d.ts"],
+
+  /*
+    Test files are excluded here and typechecked by tsconfig.test.json instead.
+
+    The reason is the `types` array above. The control bundle is shipped to a browser and
+    must not compile against Node's type definitions — if `node:fs` typechecks, someone
+    will eventually import it, and the failure appears at runtime in a reviewer's browser
+    rather than at build time. The contract test legitimately reads a file from disk, so it
+    gets its own configuration with Node types available and its own place in the
+    typecheck script.
+  */
+  "exclude": ["node_modules", "out", "src/**/*.test.ts"]
+}

@@ -1,0 +1,430 @@
+# =============================================================================
+# GrantFlow — CI build (main)
+# =============================================================================
+# Runs on every merge to main. Produces the ONE set of immutable artifacts that
+# cd-release.yml promotes through Dev → Test → Pre-prod → Prod. Nothing is ever
+# rebuilt per environment: the binary tested in Test is byte-for-byte the binary
+# that reaches Prod, and the release manifest proves it.
+#
+# Build number IS the version. Format below yields e.g. 1.4.26215.3 —
+#   major.minor.<2-digit year><day of year>.<daily revision>
+# Every part stays under the 65535 ceiling that .NET assembly versions impose,
+# and the version sorts monotonically without anyone maintaining a counter.
+# =============================================================================
+
+name: '$(majorVersion).$(minorVersion).$(Year:yy)$(DayOfYear).$(Rev:r)'
+
+trigger:
+  batch: true                # Merge storms produce one build, not six.
+  branches:
+    include:
+    - main
+  paths:
+    exclude:
+    - 'docs/**'
+    - '**/*.md'
+
+pr: none                     # PR validation lives in pr-validation.yml.
+
+# Nightly drift detection (see the DevDrift stage). Deliberately not on
+# weekends: nobody is authoring in Dev, and a red build nobody reads is worse
+# than no build.
+schedules:
+- cron: '0 6 * * 1-5'
+  displayName: 'Weekday 06:00 UTC — Dev environment drift check'
+  branches:
+    include:
+    - main
+  always: true
+
+pool:
+  vmImage: 'windows-2022'
+
+variables:
+- group: 'GrantFlow-Common'
+- name: majorVersion
+  value: 1
+- name: minorVersion
+  value: 4
+- name: buildConfiguration
+  value: 'Release'
+- name: solutionName
+  value: 'GrantFlow.Core'
+- name: solutionSourceFolder
+  value: 'src/solutions/GrantFlow.Core'
+- name: pcfPath
+  value: 'src/pcf/merit-score-matrix'
+- name: coverageThreshold
+  value: 80
+
+stages:
+
+# ---------------------------------------------------------------------------
+# 1. Compile and test at the released version.
+# ---------------------------------------------------------------------------
+- stage: Build
+  displayName: '1 · Build + test'
+  condition: ne(variables['Build.Reason'], 'Schedule')
+  jobs:
+  - job: DotNet
+    displayName: '.NET build, test, publish binaries'
+    timeoutInMinutes: 25
+    steps:
+    # Plugin assemblies must be strong-named to register in the Dataverse
+    # sandbox. The key is a secure file, not a repository file, so that a fork
+    # cannot produce an assembly that passes as ours.
+    - task: DownloadSecureFile@1
+      name: pluginSigningKey
+      displayName: 'Download plugin strong-name key'
+      inputs:
+        secureFile: 'GrantFlow.Plugins.snk'
+
+    - template: templates/dotnet-build.yml
+      parameters:
+        buildConfiguration: $(buildConfiguration)
+        buildVersion: '$(Build.BuildNumber)'
+        informationalVersion: '$(Build.BuildNumber)+$(Build.SourceVersion)'
+        runFormatCheck: true
+        runTests: true
+        coverageThreshold: $(coverageThreshold)
+        publishBinaries: true
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish plugin assemblies'
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)/plugins'
+        artifact: 'plugins'
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish Azure Functions package'
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)/functions'
+        artifact: 'functions'
+
+  - job: Pcf
+    displayName: 'PCF control production bundle'
+    timeoutInMinutes: 15
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - task: NodeTool@0
+      displayName: 'Install Node 20 LTS'
+      inputs:
+        versionSpec: '20.x'
+
+    - task: Cache@2
+      displayName: 'Restore npm cache'
+      inputs:
+        key: 'npm | "$(Agent.OS)" | $(pcfPath)/package-lock.json'
+        path: '$(Pipeline.Workspace)/.npm'
+
+    - script: npm ci --cache $(Pipeline.Workspace)/.npm --prefer-offline
+      displayName: 'npm ci'
+      workingDirectory: '$(pcfPath)'
+
+    - script: npm test -- --ci
+      displayName: 'Jest unit + property tests'
+      workingDirectory: '$(pcfPath)'
+
+    - script: npm run build -- --buildMode production
+      displayName: 'Production bundle'
+      workingDirectory: '$(pcfPath)'
+
+    # Published for traceability and for local debugging of a released version.
+    # The bundle that actually ships is the one inside the solution source
+    # (committed by Sync-Solution.ps1 from the Dev environment) — this artifact
+    # is the independent rebuild that proves the committed bundle is buildable
+    # from the TypeScript in this commit.
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish PCF bundle'
+      inputs:
+        targetPath: '$(pcfPath)/out/controls'
+        artifact: 'pcf'
+
+# ---------------------------------------------------------------------------
+# 2. Package the solution as BOTH managed and unmanaged.
+#    Unmanaged goes to the shared Dev integration environment only.
+#    Managed is the only thing that touches Test, Pre-prod or Prod — an
+#    unmanaged import downstream welds the solution to that environment and
+#    makes clean uninstall impossible.
+# ---------------------------------------------------------------------------
+- stage: Package
+  displayName: '2 · Package solution'
+  dependsOn: Build
+  condition: succeeded()
+  jobs:
+  - job: PackSolution
+    displayName: 'Pack managed + unmanaged, re-run Solution Checker'
+    timeoutInMinutes: 25
+    steps:
+    - template: templates/solution-package.yml
+      parameters:
+        solutionName: $(solutionName)
+        solutionSourceFolder: $(solutionSourceFolder)
+        solutionType: 'Both'
+        solutionVersion: '$(Build.BuildNumber)'
+        # Re-run on main because a merge commit is a code path no PR build ever
+        # compiled. Cheap insurance against a semantic merge conflict shipping.
+        runChecker: true
+        checkerErrorLevel: 'HighIssueCount'
+        checkerErrorThreshold: 0
+        publishArtifact: true
+        artifactName: 'solutions'
+
+# ---------------------------------------------------------------------------
+# 3. Release manifest + deployment tooling.
+#    The manifest is what an incident review reads at 02:00: what version, what
+#    commit, which artifacts, which hashes. Deployment scripts travel WITH the
+#    release rather than being read from main at deploy time, so a rollback
+#    deploys the scripts that shipped with the version being restored.
+# ---------------------------------------------------------------------------
+- stage: Release
+  displayName: '3 · Release manifest'
+  dependsOn:
+  - Build
+  - Package
+  condition: succeeded()
+  jobs:
+  - job: Manifest
+    displayName: 'Assemble release manifest and deployment tooling'
+    timeoutInMinutes: 10
+    steps:
+    - checkout: self
+      fetchDepth: 1
+
+    - download: current
+      displayName: 'Download build artifacts'
+      artifact: 'solutions'
+
+    - download: current
+      artifact: 'functions'
+
+    - download: current
+      artifact: 'plugins'
+
+    - download: current
+      artifact: 'pcf'
+
+    - task: PowerShell@2
+      displayName: 'Generate release-manifest.json'
+      inputs:
+        pwsh: true
+        targetType: 'inline'
+        script: |
+          $ErrorActionPreference = 'Stop'
+
+          $staging = Join-Path '$(Build.ArtifactStagingDirectory)' 'release'
+          New-Item -ItemType Directory -Path $staging -Force | Out-Null
+
+          $artifactRoot = '$(Pipeline.Workspace)'
+          $files = Get-ChildItem -Path $artifactRoot -Recurse -File `
+                   -Include '*.zip', '*.dll' -ErrorAction SilentlyContinue
+
+          if (-not $files) {
+              throw "No artifacts found under '$artifactRoot'. The Build or Package stage produced nothing deployable."
+          }
+
+          $artifacts = foreach ($file in $files) {
+              [pscustomobject]@{
+                  name   = $file.Name
+                  path   = $file.FullName.Substring($artifactRoot.Length).TrimStart('\', '/')
+                  bytes  = $file.Length
+                  sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+              }
+          }
+
+          $manifest = [ordered]@{
+              product         = 'GrantFlow'
+              version         = '$(Build.BuildNumber)'
+              solutionName    = '$(solutionName)'
+              solutionVersion = '$(Build.BuildNumber)'
+              commit          = '$(Build.SourceVersion)'
+              branch          = '$(Build.SourceBranchName)'
+              buildId         = '$(Build.BuildId)'
+              buildDefinition = '$(Build.DefinitionName)'
+              builtUtc        = (Get-Date).ToUniversalTime().ToString('o')
+              artifacts       = @($artifacts)
+          }
+
+          $manifestPath = Join-Path $staging 'release-manifest.json'
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestPath -Encoding utf8
+          Write-Host "Release manifest written to $manifestPath"
+
+          # Human-readable twin, surfaced on the build summary tab.
+          $summary = New-Object System.Text.StringBuilder
+          [void]$summary.AppendLine("## GrantFlow $($manifest.version)")
+          [void]$summary.AppendLine('')
+          [void]$summary.AppendLine("Commit `$($manifest.commit)` · built $($manifest.builtUtc)")
+          [void]$summary.AppendLine('')
+          [void]$summary.AppendLine('| Artifact | Size (KB) | SHA-256 (first 16) |')
+          [void]$summary.AppendLine('|---|---:|---|')
+          foreach ($a in $artifacts) {
+              [void]$summary.AppendLine("| $($a.name) | $([math]::Round($a.bytes / 1KB)) | $($a.sha256.Substring(0,16)) |")
+          }
+          $summaryPath = Join-Path $staging 'release-summary.md'
+          Set-Content -LiteralPath $summaryPath -Value $summary.ToString() -Encoding utf8
+          Write-Host "##vso[task.uploadsummary]$summaryPath"
+
+    - task: PowerShell@2
+      displayName: 'Stage deployment tooling with the release'
+      inputs:
+        pwsh: true
+        targetType: 'inline'
+        script: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path '$(Build.ArtifactStagingDirectory)' 'tooling'
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+
+          Copy-Item -Path 'build/scripts' -Destination $dest -Recurse -Force
+          Copy-Item -Path 'build/deployment-settings' -Destination $dest -Recurse -Force
+
+          # The post-deployment accessibility suite ships with the release too,
+          # so the scan that runs against Test is the scan that was written for
+          # this version rather than whatever is on main at deploy time.
+          $a11ySource = 'tests/accessibility'
+          $a11yDest = Join-Path $dest 'accessibility'
+          New-Item -ItemType Directory -Path $a11yDest -Force | Out-Null
+          Get-ChildItem -Path $a11ySource -Force |
+              Where-Object { $_.Name -notin @('node_modules', 'playwright-report', 'test-results') } |
+              Copy-Item -Destination $a11yDest -Recurse -Force
+
+          Write-Host "Deployment tooling staged from commit $(Build.SourceVersion)."
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish release manifest'
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)/release'
+        artifact: 'release'
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish deployment tooling'
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)/tooling'
+        artifact: 'tooling'
+
+# ---------------------------------------------------------------------------
+# 4. Keep the Dev authoring environment's solution version ahead of the last
+#    release. Without this, the next export from Dev carries a version lower
+#    than what is already in Test and the import is silently rejected as a
+#    downgrade — a failure mode that costs a team an afternoon the first time.
+# ---------------------------------------------------------------------------
+- stage: StampDev
+  displayName: '4 · Stamp Dev solution version'
+  dependsOn: Release
+  condition: succeeded()
+  jobs:
+  - job: SetVersion
+    displayName: 'Set Dev solution version to $(Build.BuildNumber)'
+    timeoutInMinutes: 10
+    steps:
+    - checkout: none
+
+    - task: PowerPlatformToolInstaller@2
+      displayName: 'Install Power Platform Build Tools'
+      inputs:
+        DefaultVersion: true
+
+    - task: PowerPlatformSetSolutionVersion@2
+      displayName: 'Align Dev environment with released version'
+      inputs:
+        authenticationType: 'PowerPlatformSPN'
+        PowerPlatformSPN: 'GrantFlow-Dev-ServiceConnection'
+        Environment: '$(DevEnvironmentUrl)'
+        SolutionName: '$(solutionName)'
+        SolutionVersionNumber: '$(Build.BuildNumber)'
+
+# ---------------------------------------------------------------------------
+# 5. Dev drift detection (scheduled only).
+#    Dataverse lets anyone with a maker licence change the Dev environment
+#    without touching Git. This stage exports Dev, unpacks it over the
+#    committed source, and fails if there is a diff — i.e. someone customised
+#    Dev and did not commit it. It is the single most useful control for
+#    keeping a Power Platform repository honest.
+# ---------------------------------------------------------------------------
+- stage: DevDrift
+  displayName: '5 · Dev environment drift check'
+  dependsOn: []
+  condition: eq(variables['Build.Reason'], 'Schedule')
+  jobs:
+  - job: Drift
+    displayName: 'Export Dev, unpack, fail on uncommitted diff'
+    timeoutInMinutes: 25
+    steps:
+    - checkout: self
+      fetchDepth: 1
+      persistCredentials: false
+
+    - task: PowerPlatformToolInstaller@2
+      displayName: 'Install Power Platform Build Tools'
+      inputs:
+        DefaultVersion: true
+
+    # Unpublished customisations are invisible to an export. Publishing first
+    # is what makes the comparison meaningful rather than misleading.
+    - task: PowerPlatformPublishCustomizations@2
+      displayName: 'Publish Dev customisations'
+      inputs:
+        authenticationType: 'PowerPlatformSPN'
+        PowerPlatformSPN: 'GrantFlow-Dev-ServiceConnection'
+        Environment: '$(DevEnvironmentUrl)'
+        MaxAsyncWaitTime: '30'
+
+    - task: PowerPlatformExportSolution@2
+      displayName: 'Export unmanaged solution from Dev'
+      inputs:
+        authenticationType: 'PowerPlatformSPN'
+        PowerPlatformSPN: 'GrantFlow-Dev-ServiceConnection'
+        Environment: '$(DevEnvironmentUrl)'
+        SolutionName: '$(solutionName)'
+        SolutionOutputFile: '$(Agent.TempDirectory)/drift/$(solutionName).zip'
+        Managed: false
+        AsyncOperation: true
+        MaxAsyncWaitTime: '60'
+
+    - task: PowerPlatformExportSolution@2
+      displayName: 'Export managed solution from Dev'
+      inputs:
+        authenticationType: 'PowerPlatformSPN'
+        PowerPlatformSPN: 'GrantFlow-Dev-ServiceConnection'
+        Environment: '$(DevEnvironmentUrl)'
+        SolutionName: '$(solutionName)'
+        SolutionOutputFile: '$(Agent.TempDirectory)/drift/$(solutionName)_managed.zip'
+        Managed: true
+        AsyncOperation: true
+        MaxAsyncWaitTime: '60'
+
+    - task: PowerShell@2
+      displayName: 'Unpack over source and diff'
+      inputs:
+        pwsh: true
+        targetType: 'inline'
+        script: |
+          $ErrorActionPreference = 'Stop'
+
+          pac solution unpack `
+              --zipfile "$(Agent.TempDirectory)/drift/$(solutionName).zip" `
+              --folder "$(Build.SourcesDirectory)/$(solutionSourceFolder)" `
+              --packagetype Both `
+              --allowDelete `
+              --clobber `
+              --processCanvasApps
+          if ($LASTEXITCODE -ne 0) { throw "pac solution unpack failed with exit code $LASTEXITCODE." }
+
+          # Same normalisation the developer-facing sync applies, so that a diff
+          # here means a real customisation and not export noise.
+          & "$(Build.SourcesDirectory)/build/scripts/Sync-Solution.ps1" `
+              -NormaliseOnly `
+              -SolutionName '$(solutionName)' `
+              -SolutionSourcePath "$(Build.SourcesDirectory)/$(solutionSourceFolder)"
+
+          git -C "$(Build.SourcesDirectory)" add --intent-to-add --all -- "$(solutionSourceFolder)"
+          git -C "$(Build.SourcesDirectory)" --no-pager diff --stat -- "$(solutionSourceFolder)"
+
+          git -C "$(Build.SourcesDirectory)" diff --quiet -- "$(solutionSourceFolder)"
+          if ($LASTEXITCODE -ne 0) {
+              Write-Host "##vso[task.logissue type=error]The Dev environment contains customisations that are not committed to main."
+              Write-Host "##vso[task.logissue type=error]Run build/scripts/Sync-Solution.ps1 locally, review the diff, and raise a PR."
+              exit 1
+          }
+
+          Write-Host 'Dev environment matches committed solution source.'

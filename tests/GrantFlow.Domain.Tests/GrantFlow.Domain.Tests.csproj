@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The domain suite targets .NET 8 even though the library it tests targets
+    netstandard2.0. Nothing is lost — netstandard2.0 loads cleanly on .NET 8 — and the
+    suite gains the modern runtime and a test host that starts in well under a second.
+
+    Speed is the point. A suite developers run before every commit has to be fast enough
+    that they do not start skipping it, and this one finishes in the time it takes to
+    read a diff.
+  -->
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CA1707;CA1861;CA1305;CA1304;CA1310</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+    <PackageReference Include="coverlet.collector" Version="6.0.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\domain\GrantFlow.Domain\GrantFlow.Domain.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!--
+      The scoring fixture is shared with the TypeScript control's test suite. Both languages
+      read the same file, so neither implementation can change a result without failing a
+      build in the other.
+    -->
+    <None Include="..\fixtures\*.json"
+          Link="fixtures\%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

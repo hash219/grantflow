@@ -1,0 +1,147 @@
+# =============================================================================
+# Template: solution-package.yml   (steps template)
+# =============================================================================
+# Packs the unpacked Dataverse solution source in src/solutions/GrantFlow.Core
+# into a solution .zip, and optionally runs Power Platform Solution Checker
+# against it.
+#
+# Why a template: the PR build packs Unmanaged only (fast, checker-able), the
+# CI build packs Both (Unmanaged for the shared Dev integration environment,
+# Managed for everything downstream). Those are the same operation with one
+# parameter different — duplicating the task block would guarantee they drift.
+#
+# Prerequisite: the source folder must have been produced by
+# `pac solution unpack --packagetype Both` (build/scripts/Sync-Solution.ps1
+# does this). SolutionPackager cannot synthesise a managed solution from
+# unmanaged-only source.
+# =============================================================================
+
+parameters:
+- name: solutionName
+  type: string
+  default: 'GrantFlow.Core'
+
+- name: solutionSourceFolder
+  type: string
+  default: 'src/solutions/GrantFlow.Core'
+
+- name: solutionType
+  type: string
+  default: 'Unmanaged'
+  values:
+  - Unmanaged
+  - Managed
+  - Both
+
+- name: outputFolder
+  type: string
+  default: '$(Build.ArtifactStagingDirectory)/solutions'
+
+# Four-part Dataverse version (a.b.c.d) written into Other/Solution.xml before
+# packing. Empty means "leave whatever is in source" — Sync-Solution.ps1 parks
+# a fixed placeholder there so routine exports do not produce version-only diffs.
+- name: solutionVersion
+  type: string
+  default: ''
+
+- name: installToolInstaller
+  type: boolean
+  default: true
+
+- name: runChecker
+  type: boolean
+  default: false
+
+# Solution Checker needs a tenant to call the analysis service. It analyses the
+# uploaded .zip, not the environment, so any environment's service principal
+# will do — Dev is used to keep production credentials out of PR builds.
+- name: checkerServiceConnection
+  type: string
+  default: 'GrantFlow-Dev-ServiceConnection'
+
+- name: checkerErrorLevel
+  type: string
+  default: 'HighIssueCount'
+
+- name: checkerErrorThreshold
+  type: number
+  default: 0
+
+- name: publishArtifact
+  type: boolean
+  default: true
+
+- name: artifactName
+  type: string
+  default: 'solutions'
+
+steps:
+
+- ${{ if eq(parameters.installToolInstaller, true) }}:
+  - task: PowerPlatformToolInstaller@2
+    displayName: 'Install Power Platform Build Tools'
+    inputs:
+      DefaultVersion: true
+
+# Version is stamped at pack time rather than committed, so that the version in
+# a .zip always identifies the build that produced it, and so that two feature
+# branches never conflict on Solution.xml purely because both were exported.
+- ${{ if ne(parameters.solutionVersion, '') }}:
+  - task: PowerShell@2
+    displayName: 'Stamp solution version ${{ parameters.solutionVersion }}'
+    inputs:
+      pwsh: true
+      targetType: 'inline'
+      script: |
+        $ErrorActionPreference = 'Stop'
+        $solutionXml = Join-Path '${{ parameters.solutionSourceFolder }}' 'Other/Solution.xml'
+        if (-not (Test-Path $solutionXml)) {
+            throw "Solution.xml not found at '$solutionXml'. Has the solution been unpacked into source?"
+        }
+        [xml]$doc = Get-Content -LiteralPath $solutionXml -Raw
+        $versionNode = $doc.SelectSingleNode('/ImportExportXml/SolutionManifest/Version')
+        if ($null -eq $versionNode) {
+            throw "No <Version> element in '$solutionXml'; the file is not a valid unpacked solution manifest."
+        }
+        $versionNode.InnerText = '${{ parameters.solutionVersion }}'
+        $doc.Save((Resolve-Path -LiteralPath $solutionXml).Path)
+        Write-Host "##vso[task.logissue type=warning]Solution version stamped to ${{ parameters.solutionVersion }} for this build only (not committed)."
+
+- task: PowerPlatformPackSolution@2
+  displayName: 'Pack ${{ parameters.solutionName }} (${{ parameters.solutionType }})'
+  inputs:
+    SolutionSourceFolder: '${{ parameters.solutionSourceFolder }}'
+    SolutionOutputFile: '${{ parameters.outputFolder }}/${{ parameters.solutionName }}.zip'
+    SolutionType: '${{ parameters.solutionType }}'
+    ProcessCanvasApps: true
+
+# Solution Checker is the platform's own static analysis: it catches
+# unsupported JavaScript APIs, plugins that will time out in the sandbox,
+# missing indexes on high-volume tables, and web resources that break in
+# newer clients. High-severity findings are the class of defect that surfaces
+# in production as an outage, so the threshold is zero and it is not
+# negotiable in a PR.
+#
+# To suppress a rule, add it to RulesToOverride *and* record the reason in an
+# ADR. An override with no ADR is a review rejection.
+#   RulesToOverride: '[{"Id":"meta-remove-dup-reg","OverrideLevel":"Low"}]'
+- ${{ if eq(parameters.runChecker, true) }}:
+  - task: PowerPlatformChecker@2
+    displayName: 'Solution Checker (fail on High)'
+    inputs:
+      PowerPlatformSPN: '${{ parameters.checkerServiceConnection }}'
+      UseDefaultPACheckerEndpoint: true
+      FilesToAnalyze: '${{ parameters.outputFolder }}/*.zip'
+      RuleSet: '0ad12346-e108-40b8-a956-9a8f95ea18c9'   # "Solution Checker" ruleset
+      ErrorLevel: '${{ parameters.checkerErrorLevel }}'
+      ErrorThreshold: ${{ parameters.checkerErrorThreshold }}
+      FailOnPowerAppsCheckerAnalysisError: true
+      ArtifactDestinationName: 'SolutionCheckerResults'
+
+- ${{ if eq(parameters.publishArtifact, true) }}:
+  - task: PublishPipelineArtifact@1
+    displayName: 'Publish solution artifact (${{ parameters.artifactName }})'
+    inputs:
+      targetPath: '${{ parameters.outputFolder }}'
+      artifact: '${{ parameters.artifactName }}'
+      publishLocation: 'pipeline'

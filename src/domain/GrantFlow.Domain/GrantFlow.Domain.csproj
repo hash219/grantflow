@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The domain library targets netstandard2.0 deliberately.
+
+    That single choice is what lets the *same* compiled business rules be loaded by:
+      - GrantFlow.Plugins        (net462, Dataverse sandbox)
+      - GrantFlow.Integrations   (.NET 8 isolated Azure Functions)
+      - GrantFlow.Domain.Tests   (.NET 8, fast local runs)
+
+    There is exactly one implementation of eligibility, conflict of interest, merit
+    normalisation and payment scheduling in this solution. Not three that drift.
+
+    This project must never take a dependency on the Dataverse SDK, on Azure packages,
+    or on anything that touches I/O. That constraint is enforced by code review and by
+    the architecture test in GrantFlow.Domain.Tests/ArchitectureTests.cs.
+  -->
+
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <RootNamespace>GrantFlow.Domain</RootNamespace>
+    <AssemblyName>GrantFlow.Domain</AssemblyName>
+    <Description>Pure business rules for research grants administration. No infrastructure dependencies.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="GrantFlow.Domain.Tests" />
+  </ItemGroup>
+
+</Project>

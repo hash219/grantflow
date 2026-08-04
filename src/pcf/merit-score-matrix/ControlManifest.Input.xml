@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<manifest>
+  <!--
+    The reviewer scoring grid.
+
+    Replaces a column of loose numeric fields with one control that validates against the
+    rubric, shows the weighted total as it is entered, and announces its state to assistive
+    technology. The rubric is passed in as configuration rather than compiled in, so a
+    competition can change its criteria without a new control version.
+  -->
+  <control namespace="GrantFlow"
+           constructor="MeritScoreMatrix"
+           version="1.0.0"
+           display-name-key="MeritScoreMatrix_Display_Key"
+           description-key="MeritScoreMatrix_Desc_Key"
+           control-type="standard">
+
+    <!--
+      The bound column. The control writes the weighted total here, and the plugin
+      recomputes it server-side on save — a value that arrived from a browser is not
+      evidence of anything.
+    -->
+    <property name="weightedScore"
+              display-name-key="WeightedScore_Display_Key"
+              description-key="WeightedScore_Desc_Key"
+              of-type="Decimal"
+              usage="bound"
+              required="true" />
+
+    <!-- The rubric as JSON: criteria, bilingual labels, relative weights. -->
+    <property name="rubricJson"
+              display-name-key="RubricJson_Display_Key"
+              description-key="RubricJson_Desc_Key"
+              of-type="SingleLine.TextArea"
+              usage="input"
+              required="true" />
+
+    <!-- The scores entered so far, as JSON, persisted alongside the total. -->
+    <property name="scoresJson"
+              display-name-key="ScoresJson_Display_Key"
+              description-key="ScoresJson_Desc_Key"
+              of-type="Multiple"
+              usage="bound"
+              required="true" />
+
+    <property name="minimumScore"
+              display-name-key="MinimumScore_Display_Key"
+              description-key="MinimumScore_Desc_Key"
+              of-type="Whole.None"
+              usage="input"
+              required="false" />
+
+    <property name="maximumScore"
+              display-name-key="MaximumScore_Display_Key"
+              description-key="MaximumScore_Desc_Key"
+              of-type="Whole.None"
+              usage="input"
+              required="false" />
+
+    <resources>
+      <code path="index.ts" order="1" />
+      <css path="css/merit-score-matrix.css" order="1" />
+      <resx path="strings/MeritScoreMatrix.1033.resx" version="1.0.0" />
+      <resx path="strings/MeritScoreMatrix.1036.resx" version="1.0.0" />
+    </resources>
+
+    <!--
+      No feature-usage entries are declared. This control renders and calculates; it does
+      not call the Web API, use device capabilities, or reach outside its own container.
+      Every capability declared here is one a security assessment has to review, so the
+      list stays empty until something genuinely needs to be on it.
+    -->
+  </control>
+</manifest>

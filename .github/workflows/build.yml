@@ -1,0 +1,353 @@
+# =============================================================================
+# GrantFlow — build and validate (GitHub Actions)
+# =============================================================================
+# The delivery pipeline of record is Azure DevOps (build/azure-pipelines).
+# This workflow is the public mirror's equivalent: it runs the same gates that
+# do not require a tenant, so that anyone reading this repository on GitHub can
+# see the build go green without access to a Dataverse environment.
+#
+# Where the two differ, Azure DevOps is authoritative — that is stated at each
+# point rather than papered over.
+# =============================================================================
+
+name: Build
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# A second push to the same PR makes the first run irrelevant. Cancelling it
+# returns the runner to the pool instead of burning minutes on a dead commit.
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_VERSION: '8.0.x'
+  NODE_VERSION: '20.x'
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 'true'
+  NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+  BUILD_CONFIGURATION: Release
+  COVERAGE_THRESHOLD: '80'
+
+jobs:
+
+  # ---------------------------------------------------------------------------
+  # Authoritative .NET build. Windows because GrantFlow.Plugins targets net462
+  # and needs the .NET Framework reference assemblies, which only the Windows
+  # runners carry.
+  # ---------------------------------------------------------------------------
+  dotnet:
+    name: .NET build, style, test, coverage
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Packages.props', '**/Directory.Build.props') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      - name: Restore
+        run: dotnet restore GrantFlow.sln
+
+      # The .editorconfig is the standard. Enforcing it here keeps style out of
+      # code review, where it competes for attention with the actual change.
+      - name: Style gate (dotnet format --verify-no-changes)
+        run: dotnet format GrantFlow.sln --verify-no-changes --severity warn --no-restore
+
+      - name: Build
+        run: >-
+          dotnet build GrantFlow.sln
+          --configuration ${{ env.BUILD_CONFIGURATION }}
+          --no-restore
+          -warnaserror
+          -p:ContinuousIntegrationBuild=true
+
+      - name: Test with coverage
+        run: >-
+          dotnet test GrantFlow.sln
+          --configuration ${{ env.BUILD_CONFIGURATION }}
+          --no-build
+          --logger "trx;LogFileName=test-results.trx"
+          --collect:"XPlat Code Coverage"
+          --results-directory ${{ runner.temp }}/TestResults
+
+      - name: Install ReportGenerator (pinned)
+        if: always()
+        run: dotnet tool install --global dotnet-reportgenerator-globaltool --version 5.3.11
+
+      - name: Merge coverage
+        if: always()
+        run: >-
+          reportgenerator
+          -reports:${{ runner.temp }}/TestResults/**/coverage.cobertura.xml
+          -targetdir:${{ runner.temp }}/coverage
+          -reporttypes:"Cobertura;MarkdownSummaryGithub;TextSummary"
+
+      # Same script a developer runs locally and the same script Azure DevOps
+      # runs. One definition of "enough coverage", three places it is applied.
+      - name: Coverage gate
+        shell: pwsh
+        run: |
+          ./build/scripts/Invoke-QualityGate.ps1 `
+              -Task Coverage `
+              -CoverageThreshold ${{ env.COVERAGE_THRESHOLD }} `
+              -CoverageReportPath "${{ runner.temp }}/coverage/Cobertura.xml"
+
+      - name: Publish coverage to the job summary
+        if: always()
+        shell: pwsh
+        run: |
+          $summary = "${{ runner.temp }}/coverage/SummaryGithub.md"
+          if (Test-Path $summary) {
+              Get-Content $summary | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dotnet-test-results
+          path: |
+            ${{ runner.temp }}/TestResults/**/*.trx
+            ${{ runner.temp }}/coverage/**
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Portability proof. The central architectural claim of this repository is
+  # that the domain has no Dataverse and no Windows dependency. Running the
+  # portable suites on Linux is the cheapest way to keep that claim true —
+  # the first `System.Windows` or registry call to sneak in fails here.
+  # ---------------------------------------------------------------------------
+  portability:
+    name: Portable suite · ${{ matrix.project }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        project:
+          - tests/GrantFlow.Domain.Tests/GrantFlow.Domain.Tests.csproj
+          - tests/GrantFlow.Integrations.Tests/GrantFlow.Integrations.Tests.csproj
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Packages.props', '**/Directory.Build.props') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      - name: Test
+        run: >-
+          dotnet test ${{ matrix.project }}
+          --configuration ${{ env.BUILD_CONFIGURATION }}
+          --logger "trx;LogFileName=linux-results.trx"
+          --results-directory ${{ runner.temp }}/TestResults
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          # Artifact names must be unique across a matrix; v4 no longer merges them.
+          name: portability-results-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/TestResults/**/*.trx
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # PCF control. It mirrors the domain's scoring maths in TypeScript so the
+  # reviewer grid stays responsive; its own suite is all that stands between a
+  # reviewer and a wrong number on screen.
+  # ---------------------------------------------------------------------------
+  pcf:
+    name: PCF · merit-score-matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: src/pcf/merit-score-matrix
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: src/pcf/merit-score-matrix/package-lock.json
+
+      # `npm ci` not `npm install`: the lock file is the contract. An install
+      # that silently resolves a different tree makes the build unreproducible.
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      # Separate from lint deliberately. pcf-scripts will happily bundle a
+      # control that does not typecheck.
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test -- --ci --reporters=default --reporters=jest-junit
+        env:
+          JEST_JUNIT_OUTPUT_DIR: ${{ runner.temp }}/pcf-test-results
+          JEST_JUNIT_OUTPUT_NAME: pcf-junit.xml
+
+      - name: Production bundle
+        run: npm run build -- --buildMode production
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pcf-test-results
+          path: ${{ runner.temp }}/pcf-test-results/*.xml
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Accessibility. WCAG 2.1 AA is a build gate, not a review comment. Serious
+  # and critical axe violations fail; moderate and minor are reported and
+  # triaged, because a pipeline that fails on every axe rule is a pipeline the
+  # team learns to ignore.
+  # ---------------------------------------------------------------------------
+  accessibility:
+    name: Accessibility (axe / WCAG 2.1 AA)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: tests/accessibility
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: tests/accessibility/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run axe smoke scan
+        run: npm run test:a11y
+        env:
+          AXE_TARGET: harness
+          AXE_FAIL_ON: serious,critical
+
+      - name: Upload accessibility report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: accessibility-report
+          path: tests/accessibility/playwright-report
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Official languages. No user-facing string ships English-only. This is the
+  # gate that makes bilingual delivery a modelling constraint rather than a
+  # translation pass at the end of the project.
+  # ---------------------------------------------------------------------------
+  official-languages:
+    name: Bilingual completeness
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Scan for strings missing a French value
+        shell: pwsh
+        run: |
+          ./build/scripts/Test-FrenchCompleteness.ps1 `
+              -RepositoryRoot "${{ github.workspace }}" `
+              -ReportPath "${{ runner.temp }}/french-completeness.md"
+
+      - name: Publish report to the job summary
+        if: always()
+        shell: pwsh
+        run: |
+          $report = "${{ runner.temp }}/french-completeness.md"
+          if (Test-Path $report) {
+              Get-Content $report | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          }
+
+  # ---------------------------------------------------------------------------
+  # Solution Checker. Needs a tenant, so it is skipped on forks — secrets are
+  # not exposed to fork PRs by design, and a job that fails for everyone
+  # outside the org teaches contributors to ignore red builds.
+  #
+  # HONEST LIMITATION: the GitHub action exposes fewer failure knobs than
+  # PowerPlatformChecker@2 does in Azure DevOps. The enforcing gate — fail on
+  # any High-severity finding — lives in build/azure-pipelines/pr-validation.yml.
+  # This job runs the same analysis for visibility on the mirror.
+  # ---------------------------------------------------------------------------
+  solution-checker:
+    name: Power Platform Solution Checker
+    runs-on: windows-latest
+    timeout-minutes: 20
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Power Platform tools
+        uses: microsoft/powerplatform-actions/actions-install@v1
+
+      - name: Pack unmanaged solution
+        uses: microsoft/powerplatform-actions/pack-solution@v1
+        with:
+          solution-folder: src/solutions/GrantFlow.Core
+          solution-file: out/GrantFlow.Core.zip
+          solution-type: Unmanaged
+          process-canvas-apps: true
+
+      - name: Run Solution Checker
+        uses: microsoft/powerplatform-actions/check-solution@v1
+        with:
+          environment-url: ${{ secrets.PP_DEV_ENVIRONMENT_URL }}
+          app-id: ${{ secrets.PP_APP_ID }}
+          client-secret: ${{ secrets.PP_CLIENT_SECRET }}
+          tenant-id: ${{ secrets.PP_TENANT_ID }}
+          path: out/GrantFlow.Core.zip
+          geo: canada
+          checker-logs-artifact-name: solution-checker-logs

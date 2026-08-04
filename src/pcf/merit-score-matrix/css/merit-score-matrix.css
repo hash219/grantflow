@@ -1,0 +1,158 @@
+/*
+ * Styling for the reviewer scoring grid.
+ *
+ * Three constraints shape everything here:
+ *
+ * 1. Contrast. Every text/background pair meets WCAG 2.1 AA — 4.5:1 for body text, 3:1 for
+ *    the focus indicator and interactive borders. The error colour below is #B10E1E rather
+ *    than a brighter red because the brighter reds that read as "error" fall under 4.5:1 on
+ *    white.
+ *
+ * 2. Colour is never the only signal. An invalid field gets a border, a thicker border, and
+ *    a text message — because roughly one in twelve men has a colour vision deficiency, and
+ *    because a red border conveys nothing at all through a screen reader.
+ *
+ * 3. The focus indicator is not removed. `outline: none` on a form control is the single
+ *    most common accessibility defect in custom components, and it makes the grid unusable
+ *    by keyboard.
+ */
+
+.gf-matrix {
+  border: 1px solid #6f6f6f;
+  border-radius: 4px;
+  padding: 0.75rem 1rem 1rem;
+  margin: 0;
+}
+
+.gf-matrix legend {
+  font-weight: 600;
+  padding: 0 0.35rem;
+  color: #1a1a1a;
+}
+
+.gf-matrix__row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 6rem;
+  grid-template-areas:
+    'label input'
+    'error error';
+  align-items: center;
+  gap: 0.35rem 1rem;
+  padding: 0.4rem 0;
+}
+
+/* Below this width the two-column grid squeezes the label to a few characters per line.
+   Stacking is more readable than a column that technically still fits. */
+@media (max-width: 30rem) {
+  .gf-matrix__row {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      'label'
+      'input'
+      'error';
+  }
+}
+
+.gf-matrix__label {
+  grid-area: label;
+  color: #1a1a1a;
+}
+
+.gf-matrix__input {
+  grid-area: input;
+  width: 100%;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid #6f6f6f;
+  border-radius: 3px;
+  font: inherit;
+  color: #1a1a1a;
+  background: #ffffff;
+
+  /* At least 44px of target height. A 24px numeric input is technically operable and
+     genuinely difficult to hit on a touch device or with a tremor. */
+  min-height: 2.75rem;
+}
+
+.gf-matrix__input:focus-visible {
+  outline: 3px solid #0f4c81;
+  outline-offset: 1px;
+}
+
+.gf-matrix__input--invalid {
+  border-color: #b10e1e;
+  border-width: 2px;
+}
+
+.gf-matrix__error {
+  grid-area: error;
+  margin: 0;
+  min-height: 1.25rem;
+  color: #b10e1e;
+  font-size: 0.875rem;
+}
+
+.gf-matrix__error:empty {
+  min-height: 0;
+}
+
+.gf-matrix__total {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 2px solid #6f6f6f;
+  font-weight: 600;
+  color: #1a1a1a;
+}
+
+.gf-matrix__total-value {
+  font-variant-numeric: tabular-nums;
+  font-size: 1.125rem;
+}
+
+.gf-matrix__empty {
+  margin: 0.5rem 0 0;
+  color: #4a4a4a;
+}
+
+/*
+ * Removed from view, kept in the accessibility tree.
+ *
+ * `display: none` and `visibility: hidden` both remove the element from the accessibility
+ * tree, so a live region declared that way announces nothing — which looks like working
+ * code and is not.
+ */
+.gf-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Honour a stated preference for reduced motion. There is no animation here today; the
+   rule is present so that adding one later cannot skip this. */
+@media (prefers-reduced-motion: reduce) {
+  .gf-matrix * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* Windows High Contrast mode discards author colours. The border and outline widths above
+   survive; these keep the invalid state distinguishable when the colour does not. */
+@media (forced-colors: active) {
+  .gf-matrix__input--invalid {
+    border-style: dashed;
+  }
+
+  .gf-matrix__input:focus-visible {
+    outline: 3px solid CanvasText;
+  }
+}

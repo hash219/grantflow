@@ -1,0 +1,15 @@
+{
+  /*
+    Typechecking for the test suite only.
+
+    Tests may use Node APIs; the control may not. Keeping the two configurations separate is
+    what makes that a compile error rather than a convention nobody enforces.
+  */
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node", "powerapps-component-framework"],
+    "noEmit": true
+  },
+  "include": ["src/**/*.ts", "generated/**/*.d.ts"],
+  "exclude": ["node_modules", "out"]
+}

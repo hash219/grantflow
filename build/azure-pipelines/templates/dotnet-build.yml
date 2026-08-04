@@ -1,0 +1,210 @@
+# =============================================================================
+# Template: dotnet-build.yml   (steps template)
+# =============================================================================
+# Consumed by pr-validation.yml and ci-build.yml.
+#
+# Why a template: PR validation and CI must compile and test the SAME way. When
+# the two drift, "it passed the PR build" stops meaning anything and the team
+# loses the only signal it has. One definition, two callers, parameterised on
+# the things that legitimately differ (version stamp, artifact publishing).
+#
+# Runs on a Windows agent. GrantFlow.Plugins targets net462, which needs the
+# .NET Framework reference assemblies present on windows-2022. The domain and
+# the Azure Functions are platform-neutral and are additionally proven on Linux
+# by the GitHub Actions matrix (.github/workflows/build.yml).
+# =============================================================================
+
+parameters:
+- name: buildConfiguration
+  type: string
+  default: Release
+
+- name: dotnetSdkVersion
+  type: string
+  default: '8.0.x'
+
+- name: solutionFile
+  type: string
+  default: 'GrantFlow.sln'
+
+# Semantic version stamped into every assembly. PR builds pass the default;
+# CI passes a build-number-derived version so a binary can always be traced
+# back to the commit that produced it.
+- name: buildVersion
+  type: string
+  default: '0.0.0'
+
+- name: informationalVersion
+  type: string
+  default: 'local'
+
+- name: runFormatCheck
+  type: boolean
+  default: true
+
+- name: runTests
+  type: boolean
+  default: true
+
+- name: coverageThreshold
+  type: number
+  default: 80
+
+# CI publishes deployable output; PR validation does not need to.
+- name: publishBinaries
+  type: boolean
+  default: false
+
+- name: artifactStagingDirectory
+  type: string
+  default: '$(Build.ArtifactStagingDirectory)'
+
+steps:
+
+- task: UseDotNet@2
+  displayName: 'Install .NET SDK ${{ parameters.dotnetSdkVersion }}'
+  inputs:
+    packageType: 'sdk'
+    version: ${{ parameters.dotnetSdkVersion }}
+
+# NuGet restore is the single slowest step in the build and it is entirely
+# deterministic given the project files. Caching it keeps PR feedback inside
+# the ten-minute window the team committed to in the Definition of Done.
+- task: Cache@2
+  displayName: 'Restore NuGet cache'
+  inputs:
+    key: 'nuget | "$(Agent.OS)" | **/*.csproj, **/Directory.Packages.props'
+    restoreKeys: |
+      nuget | "$(Agent.OS)"
+      nuget
+    path: '$(NUGET_PACKAGES)'
+  env:
+    NUGET_PACKAGES: '$(Pipeline.Workspace)/.nuget/packages'
+
+- task: DotNetCoreCLI@2
+  displayName: 'Restore'
+  inputs:
+    command: 'restore'
+    projects: '${{ parameters.solutionFile }}'
+    feedsToUse: 'select'
+  env:
+    NUGET_PACKAGES: '$(Pipeline.Workspace)/.nuget/packages'
+
+# Style is not a matter of taste once a team is larger than one person. The
+# .editorconfig is the standard; this gate stops style from being litigated in
+# code review, where it crowds out discussion of the actual change.
+- ${{ if eq(parameters.runFormatCheck, true) }}:
+  - task: DotNetCoreCLI@2
+    displayName: 'Style gate: dotnet format --verify-no-changes'
+    inputs:
+      command: 'custom'
+      custom: 'format'
+      arguments: '${{ parameters.solutionFile }} --verify-no-changes --severity warn --no-restore --verbosity diagnostic'
+
+# TreatWarningsAsErrors is set in Directory.Build.props; passing it here as well
+# means a developer cannot quietly relax it in one project file without the
+# pipeline noticing.
+- task: DotNetCoreCLI@2
+  displayName: 'Build (${{ parameters.buildConfiguration }})'
+  inputs:
+    command: 'build'
+    projects: '${{ parameters.solutionFile }}'
+    arguments: >-
+      --configuration ${{ parameters.buildConfiguration }}
+      --no-restore
+      -warnaserror
+      -p:Version=${{ parameters.buildVersion }}
+      -p:InformationalVersion=${{ parameters.informationalVersion }}
+      -p:ContinuousIntegrationBuild=true
+  env:
+    NUGET_PACKAGES: '$(Pipeline.Workspace)/.nuget/packages'
+
+- ${{ if eq(parameters.runTests, true) }}:
+  - task: DotNetCoreCLI@2
+    displayName: 'Unit tests with coverage'
+    inputs:
+      command: 'test'
+      projects: '${{ parameters.solutionFile }}'
+      arguments: >-
+        --configuration ${{ parameters.buildConfiguration }}
+        --no-build
+        --logger trx
+        --collect:"XPlat Code Coverage"
+        --results-directory $(Agent.TempDirectory)/TestResults
+      publishTestResults: false
+
+  - task: PublishTestResults@2
+    displayName: 'Publish test results'
+    condition: succeededOrFailed()
+    inputs:
+      testResultsFormat: 'VSTest'
+      testResultsFiles: '$(Agent.TempDirectory)/TestResults/**/*.trx'
+      mergeTestResults: true
+      failTaskOnFailedTests: true
+      testRunTitle: 'GrantFlow unit tests (${{ parameters.buildConfiguration }})'
+
+  # ReportGenerator merges the per-project Cobertura files into one report.
+  # Pinned, not floating: a silent tool upgrade that changes the coverage
+  # calculation would move a build gate without anyone deciding to move it.
+  - script: dotnet tool install --global dotnet-reportgenerator-globaltool --version 5.3.11
+    displayName: 'Install ReportGenerator (pinned)'
+    condition: succeededOrFailed()
+
+  - script: >-
+      reportgenerator
+      -reports:$(Agent.TempDirectory)/TestResults/**/coverage.cobertura.xml
+      -targetdir:$(Agent.TempDirectory)/coverage
+      -reporttypes:Cobertura;HtmlInline_AzurePipelines;TextSummary
+    displayName: 'Merge coverage reports'
+    condition: succeededOrFailed()
+
+  - task: PublishCodeCoverageResults@2
+    displayName: 'Publish code coverage'
+    condition: succeededOrFailed()
+    inputs:
+      summaryFileLocation: '$(Agent.TempDirectory)/coverage/Cobertura.xml'
+      pathToSources: '$(Build.SourcesDirectory)'
+      failIfCoverageEmpty: true
+
+  # The same script a developer runs locally (build/scripts/Invoke-QualityGate.ps1)
+  # enforces the threshold here. If the gate only exists in YAML, developers find
+  # out they failed it after pushing, which is the expensive place to find out.
+  - task: PowerShell@2
+    displayName: 'Coverage gate (>= ${{ parameters.coverageThreshold }}% line coverage)'
+    inputs:
+      pwsh: true
+      filePath: '$(Build.SourcesDirectory)/build/scripts/Invoke-QualityGate.ps1'
+      arguments: >-
+        -Task Coverage
+        -CoverageThreshold ${{ parameters.coverageThreshold }}
+        -CoverageReportPath "$(Agent.TempDirectory)/coverage/Cobertura.xml"
+
+- ${{ if eq(parameters.publishBinaries, true) }}:
+  # Plugin assemblies are registered into Dataverse by assembly name + version.
+  # Publishing them as a discrete artifact means a deployed plugin can be
+  # matched byte-for-byte against the build that produced it during an incident.
+  - task: DotNetCoreCLI@2
+    displayName: 'Publish plugin assemblies'
+    inputs:
+      command: 'publish'
+      publishWebProjects: false
+      zipAfterPublish: false
+      modifyOutputPath: false
+      projects: 'src/plugins/GrantFlow.Plugins/GrantFlow.Plugins.csproj'
+      arguments: >-
+        --configuration ${{ parameters.buildConfiguration }}
+        --no-build
+        --output ${{ parameters.artifactStagingDirectory }}/plugins
+
+  - task: DotNetCoreCLI@2
+    displayName: 'Publish Azure Functions package'
+    inputs:
+      command: 'publish'
+      publishWebProjects: false
+      zipAfterPublish: true
+      modifyOutputPath: false
+      projects: 'src/functions/GrantFlow.Integrations/GrantFlow.Integrations.csproj'
+      arguments: >-
+        --configuration ${{ parameters.buildConfiguration }}
+        --no-build
+        --output ${{ parameters.artifactStagingDirectory }}/functions

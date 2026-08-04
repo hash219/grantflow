@@ -1,0 +1,91 @@
+# =============================================================================
+# GrantFlow — CodeQL static analysis
+# =============================================================================
+# Why this exists separately from the build: the build answers "does it work",
+# CodeQL answers "can it be abused". For a grants system those are different
+# questions with different owners. Findings land in the Security tab and are
+# triaged weekly, not at release time.
+#
+# Two languages, two runners:
+#   csharp                 net462 plugins need the .NET Framework reference
+#                          assemblies, so the C# analysis must build on Windows.
+#   javascript-typescript  PCF control, web resources and Power Pages web
+#                          templates. No build required.
+# =============================================================================
+
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  # Weekly re-scan on unchanged code. CodeQL ships new queries continuously; a
+  # vulnerability class discovered after a merge would otherwise never be
+  # applied to code that is no longer being changed.
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+
+    permissions:
+      # Least privilege: CodeQL needs to write results and read the code.
+      # Nothing here needs write access to the repository contents.
+      security-events: write
+      packages: read
+      actions: read
+      contents: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: csharp
+            runner: windows-latest
+            build-mode: manual
+          - language: javascript-typescript
+            runner: ubuntu-latest
+            build-mode: none
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET SDK
+        if: matrix.language == 'csharp'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          # security-and-quality adds the maintainability queries on top of the
+          # default security set. A grants system lives for a decade; the
+          # quality queries are the ones that keep it maintainable that long.
+          queries: security-and-quality
+
+      # Manual build mode rather than autobuild: autobuild guesses, and a
+      # mixed netstandard2.0 / net462 / net8.0 solution is exactly the shape it
+      # guesses wrong on, producing a silently partial analysis.
+      - name: Build (C#)
+        if: matrix.language == 'csharp'
+        run: |
+          dotnet restore GrantFlow.sln
+          dotnet build GrantFlow.sln --configuration Release --no-restore -p:UseSharedCompilation=false
+
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: '/language:${{ matrix.language }}'

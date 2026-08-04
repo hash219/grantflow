@@ -1,0 +1,50 @@
+<Project>
+
+  <!--
+    Repository-wide build settings.
+
+    Rationale: every quality knob that should apply to *all* projects lives here so a new
+    project cannot silently opt out of the standard. Project files stay short and only
+    declare what makes them different.
+  -->
+
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <NeutralLanguage>en-CA</NeutralLanguage>
+    <Deterministic>true</Deterministic>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+
+    <!--
+      Warnings are errors. Not because every warning matters equally, but because a build
+      that tolerates warnings accumulates them: eighty warnings is functionally the same as
+      no warnings at all, since nobody reads the eighty-first. The cost of this setting is a
+      few minutes at the point a warning is introduced; the cost of not having it is paid
+      permanently, by everyone.
+
+      A warning that is genuinely wrong for a specific case is suppressed at the call site
+      with a justification, which is reviewable. A blanket NoWarn is not.
+    -->
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+
+    <!-- CS1591 (missing XML comment) is noise on internal/test types; documentation is
+         enforced by code review on public domain types, not by the compiler. -->
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+
+    <Product>GrantFlow</Product>
+    <Company>GrantFlow Reference Implementation</Company>
+    <Copyright>MIT Licence</Copyright>
+  </PropertyGroup>
+
+  <!-- Analyzers run everywhere. Warnings are surfaced in the PR pipeline; the build gate
+       is configured in .editorconfig so severity can be tuned per rule without editing
+       every project file. -->
+  <PropertyGroup>
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <AnalysisLevel>latest</AnalysisLevel>
+    <AnalysisMode>Recommended</AnalysisMode>
+    <EnforceCodeStyleInBuild>false</EnforceCodeStyleInBuild>
+  </PropertyGroup>
+
+</Project>

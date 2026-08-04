@@ -1,0 +1,798 @@
+# =============================================================================
+# GrantFlow — Continuous delivery (Dev → Test → Pre-prod → Prod)
+# =============================================================================
+# Build once, deploy many. This pipeline never compiles anything: it consumes
+# the immutable artifacts produced by ci-build.yml and moves that exact version
+# through four environments. If a stage fails, the artifact is unchanged and the
+# fix is a new version — never a hand-edit in an environment.
+#
+# ENVIRONMENT MODEL
+#   Dev       Shared integration environment. UNMANAGED import, so makers can
+#             keep authoring. This is the only place unmanaged is ever imported.
+#   Test      Managed. QA, UAT scripts, full accessibility scan.
+#   Pre-prod  Managed. Production-shaped data volumes and a production-shaped
+#             Azure footprint. Last place a performance problem is cheap.
+#   Prod      Managed, staged upgrade, backup taken first, slot-swapped
+#             Functions.
+#
+# APPROVALS ARE NOT IN THIS FILE. Azure DevOps holds checks and approvals on the
+# Environment object (Pipelines → Environments → GrantFlow-Prod → Approvals and
+# checks). YAML declaring its own approvals would be bypassable by editing YAML,
+# which defeats the point. Who approves what is documented in build/README.md.
+#
+# ROLLBACK: see the block at the foot of this file, and the `rollback` parameter.
+# =============================================================================
+
+name: 'Release-$(resources.pipeline.ci.runName)'
+
+trigger: none
+pr: none
+
+parameters:
+# Run the pipeline with rollback=true to execute the production rollback path
+# instead of a forward deployment. Compile-time expression, so a rollback run
+# physically cannot contain the forward-deployment stages.
+- name: rollback
+  displayName: 'Roll back production instead of deploying forward'
+  type: boolean
+  default: false
+
+- name: rollbackToVersion
+  displayName: 'Version to roll production back to (e.g. 1.4.26210.2)'
+  type: string
+  default: 'none'
+
+# The run id of the cd-release execution that DEPLOYED rollbackToVersion. That
+# run captured the then-live managed solution as an artifact before importing.
+# Found in the release manifest and in the change record.
+- name: rollbackSourceRunId
+  displayName: 'cd-release run id holding the rollback artifact'
+  type: string
+  default: '0'
+
+- name: skipPreProd
+  displayName: 'Emergency: skip Pre-prod (requires an incident number in the approval note)'
+  type: boolean
+  default: false
+
+resources:
+  pipelines:
+  - pipeline: ci
+    source: 'GrantFlow-CI'
+    trigger:
+      branches:
+        include:
+        - main
+
+variables:
+- group: 'GrantFlow-Common'
+- name: solutionName
+  value: 'GrantFlow.Core'
+- name: managedSolutionZip
+  value: '$(Pipeline.Workspace)/ci/solutions/GrantFlow.Core_managed.zip'
+- name: unmanagedSolutionZip
+  value: '$(Pipeline.Workspace)/ci/solutions/GrantFlow.Core.zip'
+- name: functionPackage
+  value: '$(Pipeline.Workspace)/ci/functions/GrantFlow.Integrations.zip'
+- name: toolingRoot
+  value: '$(Pipeline.Workspace)/ci/tooling'
+- name: releaseVersion
+  value: '$(resources.pipeline.ci.runName)'
+
+stages:
+
+- ${{ if eq(parameters.rollback, false) }}:
+
+  # =========================================================================
+  # DEV — shared integration environment. Unmanaged.
+  # =========================================================================
+  # Why unmanaged here and nowhere else: makers continue to author in Dev, and
+  # a managed layer on top of their unmanaged customisations produces the
+  # "solution layering" conflicts that eat a sprint to unpick. Downstream
+  # environments have no makers, so managed is unambiguously correct there.
+  - stage: Dev
+    displayName: 'Dev · integration'
+    jobs:
+    - deployment: Deploy_Dev
+      displayName: 'Import unmanaged solution to Dev'
+      environment: 'GrantFlow-Dev'
+      pool:
+        vmImage: 'windows-2022'
+      variables:
+      - group: 'GrantFlow-Dev'
+      timeoutInMinutes: 60
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+            - download: ci
+              artifact: 'solutions'
+            - download: ci
+              artifact: 'tooling'
+
+            - task: PowerPlatformToolInstaller@2
+              displayName: 'Install Power Platform Build Tools'
+              inputs:
+                DefaultVersion: true
+
+            - task: PowerShell@2
+              displayName: 'Validate Dev deployment settings'
+              inputs:
+                pwsh: true
+                filePath: '$(toolingRoot)/scripts/New-DeploymentSettings.ps1'
+                arguments: >-
+                  -Environment Dev
+                  -SettingsPath "$(toolingRoot)/deployment-settings/dev.settings.json"
+                  -Validate
+
+            - task: PowerPlatformImportSolution@2
+              displayName: 'Import GrantFlow.Core (unmanaged)'
+              inputs:
+                authenticationType: 'PowerPlatformSPN'
+                PowerPlatformSPN: 'GrantFlow-Dev-ServiceConnection'
+                Environment: '$(DevEnvironmentUrl)'
+                SolutionInputFile: '$(unmanagedSolutionZip)'
+                UseDeploymentSettingsFile: true
+                DeploymentSettingsFile: '$(toolingRoot)/deployment-settings/dev.settings.json'
+                PublishWorkflows: true
+                OverwriteUnmanagedCustomizations: true
+                AsyncOperation: true
+                MaxAsyncWaitTime: '60'
+
+            # Forms, views and web resources stay invisible to users until
+            # published. Skipping this makes a "successful" deployment that
+            # nobody can see, which is how deployments get blamed for outages
+            # they did not cause.
+            - task: PowerPlatformPublishCustomizations@2
+              displayName: 'Publish customisations'
+              inputs:
+                authenticationType: 'PowerPlatformSPN'
+                PowerPlatformSPN: 'GrantFlow-Dev-ServiceConnection'
+                Environment: '$(DevEnvironmentUrl)'
+                MaxAsyncWaitTime: '30'
+
+            - task: AzureFunctionApp@2
+              displayName: 'Deploy GrantFlow.Integrations to Dev'
+              inputs:
+                azureSubscription: 'GrantFlow-Azure-Dev'
+                appType: 'functionApp'
+                appName: '$(FunctionAppName)'
+                resourceGroupName: '$(FunctionAppResourceGroup)'
+                package: '$(functionPackage)'
+                deploymentMethod: 'zipDeploy'
+
+  # =========================================================================
+  # TEST — managed. First environment where the managed layer is proven.
+  # =========================================================================
+  - stage: Test
+    displayName: 'Test · QA and accessibility'
+    dependsOn: Dev
+    condition: succeeded()
+    jobs:
+    - deployment: Deploy_Test
+      displayName: 'Import managed solution to Test'
+      environment: 'GrantFlow-Test'
+      pool:
+        vmImage: 'windows-2022'
+      variables:
+      - group: 'GrantFlow-Test'
+      timeoutInMinutes: 90
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+            - download: ci
+              artifact: 'solutions'
+            - download: ci
+              artifact: 'functions'
+            - download: ci
+              artifact: 'tooling'
+            - download: ci
+              artifact: 'release'
+
+            - task: PowerPlatformToolInstaller@2
+              displayName: 'Install Power Platform Build Tools'
+              inputs:
+                DefaultVersion: true
+
+            # Fail before touching the environment, not halfway through it.
+            # An import that succeeds with an unset connection reference leaves
+            # flows in a broken state that is far more work to diagnose than a
+            # pipeline that refused to start.
+            - task: PowerShell@2
+              displayName: 'Validate Test deployment settings'
+              inputs:
+                pwsh: true
+                filePath: '$(toolingRoot)/scripts/New-DeploymentSettings.ps1'
+                arguments: >-
+                  -Environment Test
+                  -SettingsPath "$(toolingRoot)/deployment-settings/test.settings.json"
+                  -Validate
+
+            - task: PowerPlatformImportSolution@2
+              displayName: 'Import GrantFlow.Core (managed)'
+              inputs:
+                authenticationType: 'PowerPlatformSPN'
+                PowerPlatformSPN: 'GrantFlow-Test-ServiceConnection'
+                Environment: '$(TestEnvironmentUrl)'
+                SolutionInputFile: '$(managedSolutionZip)'
+                UseDeploymentSettingsFile: true
+                DeploymentSettingsFile: '$(toolingRoot)/deployment-settings/test.settings.json'
+                PublishWorkflows: true
+                OverwriteUnmanagedCustomizations: true
+                AsyncOperation: true
+                MaxAsyncWaitTime: '60'
+
+            - task: PowerPlatformPublishCustomizations@2
+              displayName: 'Publish customisations'
+              inputs:
+                authenticationType: 'PowerPlatformSPN'
+                PowerPlatformSPN: 'GrantFlow-Test-ServiceConnection'
+                Environment: '$(TestEnvironmentUrl)'
+                MaxAsyncWaitTime: '30'
+
+            - task: AzureFunctionApp@2
+              displayName: 'Deploy GrantFlow.Integrations to Test'
+              inputs:
+                azureSubscription: 'GrantFlow-Azure-Test'
+                appType: 'functionApp'
+                appName: '$(FunctionAppName)'
+                resourceGroupName: '$(FunctionAppResourceGroup)'
+                package: '$(functionPackage)'
+                deploymentMethod: 'zipDeploy'
+
+            # ---- post-deployment verification ---------------------------
+            # These are ordinary deploy steps, not runOnce.on.success hooks:
+            # a failed smoke test must fail the stage so that Pre-prod never
+            # starts. An `on.success` hook cannot do that.
+            - task: AzureCLI@2
+              displayName: 'Smoke: solution version in Test matches the release'
+              inputs:
+                azureSubscription: 'GrantFlow-Azure-Test'
+                scriptType: 'pscore'
+                scriptLocation: 'inlineScript'
+                inlineScript: |
+                  $ErrorActionPreference = 'Stop'
+
+                  # The Azure service connection's SPN is registered as a
+                  # Dataverse application user, so the same identity can read
+                  # the Web API. Verifying the deployed version closes the loop
+                  # on "the import task said it worked".
+                  $token = (az account get-access-token --resource "$(TestEnvironmentUrl)" --query accessToken -o tsv)
+                  if (-not $token) { throw 'Failed to acquire a Dataverse access token for Test.' }
+
+                  $uri = "$(TestEnvironmentUrl)/api/data/v9.2/solutions?" +
+                         "`$select=version,uniquename&`$filter=uniquename eq 'GrantFlow_Core'"
+                  $response = Invoke-RestMethod -Uri $uri -Headers @{
+                      Authorization    = "Bearer $token"
+                      Accept           = 'application/json'
+                      'OData-Version'  = '4.0'
+                  }
+
+                  if ($response.value.Count -eq 0) {
+                      throw "Solution 'GrantFlow_Core' is not installed in Test after a successful import. Investigate before promoting."
+                  }
+
+                  $installed = $response.value[0].version
+                  Write-Host "Installed solution version: $installed / expected: $(releaseVersion)"
+                  if ($installed -ne '$(releaseVersion)') {
+                      throw "Version mismatch in Test. Installed '$installed' but this release is '$(releaseVersion)'."
+                  }
+
+            - task: PowerShell@2
+              displayName: 'Smoke: Azure Function health endpoint'
+              inputs:
+                pwsh: true
+                targetType: 'inline'
+                script: |
+                  $ErrorActionPreference = 'Stop'
+                  $url = '$(FunctionAppBaseUrl)/api/health'
+
+                  # Cold start on a consumption plan is real; retry rather than
+                  # declaring a false failure the on-call engineer has to unpick.
+                  for ($attempt = 1; $attempt -le 5; $attempt++) {
+                      try {
+                          $response = Invoke-RestMethod -Uri $url -Method Get -TimeoutSec 30
+                          if ($response.status -ne 'healthy') {
+                              throw "Health endpoint returned status '$($response.status)'."
+                          }
+                          Write-Host "Function app healthy (attempt $attempt); build $($response.version)."
+                          return
+                      }
+                      catch {
+                          Write-Host "Attempt $attempt failed: $($_.Exception.Message)"
+                          if ($attempt -eq 5) {
+                              throw "Function app at '$url' did not become healthy after 5 attempts."
+                          }
+                          Start-Sleep -Seconds (5 * $attempt)
+                      }
+                  }
+
+            # The PR pipeline scans components in isolation. This is the only
+            # place the assembled, authenticated portal exists — so it is the
+            # only place the real WCAG 2.1 AA result can be obtained.
+            - task: NodeTool@0
+              displayName: 'Install Node 20 LTS'
+              inputs:
+                versionSpec: '20.x'
+
+            # The suite travels in the tooling artifact, so the scan that runs
+            # against a deployed environment is the scan that shipped with this
+            # version — not whatever is on main today.
+            - script: |
+                npm ci
+                npx playwright install --with-deps chromium
+                npm run test:a11y
+              displayName: 'Full portal accessibility scan (axe / WCAG 2.1 AA)'
+              workingDirectory: '$(toolingRoot)/accessibility'
+              env:
+                AXE_TARGET: 'portal'
+                AXE_BASE_URL: '$(PortalBaseUrl)'
+                AXE_FAIL_ON: 'serious,critical'
+                PORTAL_TEST_USER: '$(PortalTestUser)'
+                PORTAL_TEST_SECRET: '$(PortalTestSecret)'
+
+  # =========================================================================
+  # PRE-PROD — managed, production-shaped. Approval gate: Development Manager
+  # plus Product Owner (configured on the GrantFlow-PreProd environment).
+  # =========================================================================
+  - ${{ if eq(parameters.skipPreProd, false) }}:
+    - stage: PreProd
+      displayName: 'Pre-prod · production-shaped verification'
+      dependsOn: Test
+      condition: succeeded()
+      jobs:
+      - deployment: Deploy_PreProd
+        displayName: 'Import managed solution to Pre-prod'
+        environment: 'GrantFlow-PreProd'
+        pool:
+          vmImage: 'windows-2022'
+        variables:
+        - group: 'GrantFlow-PreProd'
+        timeoutInMinutes: 120
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+              - download: ci
+                artifact: 'solutions'
+              - download: ci
+                artifact: 'functions'
+              - download: ci
+                artifact: 'tooling'
+
+              - task: PowerPlatformToolInstaller@2
+                displayName: 'Install Power Platform Build Tools'
+                inputs:
+                  DefaultVersion: true
+
+              - task: PowerShell@2
+                displayName: 'Validate Pre-prod deployment settings'
+                inputs:
+                  pwsh: true
+                  filePath: '$(toolingRoot)/scripts/New-DeploymentSettings.ps1'
+                  arguments: >-
+                    -Environment PreProd
+                    -SettingsPath "$(toolingRoot)/deployment-settings/preprod.settings.json"
+                    -Validate
+
+              # Captures what is live BEFORE the change. This zip is the
+              # rollback input if Pre-prod verification fails and the
+              # environment has to be returned to the last good state.
+              - task: PowerPlatformExportSolution@2
+                displayName: 'Capture current managed solution (rollback artifact)'
+                inputs:
+                  authenticationType: 'PowerPlatformSPN'
+                  PowerPlatformSPN: 'GrantFlow-PreProd-ServiceConnection'
+                  Environment: '$(PreProdEnvironmentUrl)'
+                  SolutionName: '$(solutionName)'
+                  SolutionOutputFile: '$(Build.ArtifactStagingDirectory)/rollback/GrantFlow.Core_managed.zip'
+                  Managed: true
+                  AsyncOperation: true
+                  MaxAsyncWaitTime: '60'
+                continueOnError: true   # First-ever deployment has nothing to capture.
+
+              - task: PublishPipelineArtifact@1
+                displayName: 'Publish Pre-prod rollback artifact'
+                condition: succeededOrFailed()
+                inputs:
+                  targetPath: '$(Build.ArtifactStagingDirectory)/rollback'
+                  artifact: 'rollback-preprod-$(releaseVersion)'
+
+              - task: PowerPlatformImportSolution@2
+                displayName: 'Import GrantFlow.Core (managed, staged upgrade)'
+                inputs:
+                  authenticationType: 'PowerPlatformSPN'
+                  PowerPlatformSPN: 'GrantFlow-PreProd-ServiceConnection'
+                  Environment: '$(PreProdEnvironmentUrl)'
+                  SolutionInputFile: '$(managedSolutionZip)'
+                  UseDeploymentSettingsFile: true
+                  DeploymentSettingsFile: '$(toolingRoot)/deployment-settings/preprod.settings.json'
+                  PublishWorkflows: true
+                  OverwriteUnmanagedCustomizations: true
+                  # Stage-and-upgrade is what actually removes components that
+                  # were deleted in this release. A plain update leaves orphaned
+                  # tables and fields behind forever. Rehearsing it here means
+                  # Prod is not the first time we see how long it takes.
+                  StageAndUpgrade: true
+                  AsyncOperation: true
+                  MaxAsyncWaitTime: '120'
+
+              - task: PowerPlatformPublishCustomizations@2
+                displayName: 'Publish customisations'
+                inputs:
+                  authenticationType: 'PowerPlatformSPN'
+                  PowerPlatformSPN: 'GrantFlow-PreProd-ServiceConnection'
+                  Environment: '$(PreProdEnvironmentUrl)'
+                  MaxAsyncWaitTime: '30'
+
+              - task: AzureFunctionApp@2
+                displayName: 'Deploy GrantFlow.Integrations to Pre-prod'
+                inputs:
+                  azureSubscription: 'GrantFlow-Azure-PreProd'
+                  appType: 'functionApp'
+                  appName: '$(FunctionAppName)'
+                  resourceGroupName: '$(FunctionAppResourceGroup)'
+                  package: '$(functionPackage)'
+                  deploymentMethod: 'zipDeploy'
+
+              - task: PowerShell@2
+                displayName: 'Smoke: health + ISO 20022 payment file round trip'
+                inputs:
+                  pwsh: true
+                  targetType: 'inline'
+                  script: |
+                    $ErrorActionPreference = 'Stop'
+                    $health = Invoke-RestMethod -Uri '$(FunctionAppBaseUrl)/api/health' -TimeoutSec 60
+                    if ($health.status -ne 'healthy') {
+                        throw "Pre-prod function app reported '$($health.status)'."
+                    }
+
+                    # Pre-prod carries production-shaped volumes, so this is the
+                    # last cheap opportunity to catch a payment-file regression
+                    # that only appears at scale.
+                    $result = Invoke-RestMethod -Uri '$(FunctionAppBaseUrl)/api/diagnostics/payment-file-selftest' `
+                                                -Method Post -TimeoutSec 300
+                    if (-not $result.balanced) {
+                        throw "Payment file self-test did not balance: expected $($result.expectedTotal), produced $($result.actualTotal)."
+                    }
+                    Write-Host "Payment file self-test balanced at $($result.actualTotal) across $($result.instalmentCount) instalments."
+
+  # =========================================================================
+  # PROD — managed, backed up, staged upgrade, slot-swapped Functions.
+  # Approval gate: Release Manager + Business Owner, inside the change window
+  # (business-hours check configured on the GrantFlow-Prod environment).
+  # =========================================================================
+  - stage: Prod
+    displayName: 'Prod · release'
+    ${{ if eq(parameters.skipPreProd, false) }}:
+      dependsOn: PreProd
+    ${{ else }}:
+      dependsOn: Test
+    condition: succeeded()
+    jobs:
+    - deployment: Deploy_Prod
+      displayName: 'Release GrantFlow.Core to production'
+      environment: 'GrantFlow-Prod'
+      pool:
+        vmImage: 'windows-2022'
+      variables:
+      - group: 'GrantFlow-Prod'
+      timeoutInMinutes: 180
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+            - download: ci
+              artifact: 'solutions'
+            - download: ci
+              artifact: 'functions'
+            - download: ci
+              artifact: 'tooling'
+            - download: ci
+              artifact: 'release'
+
+            - task: PowerPlatformToolInstaller@2
+              displayName: 'Install Power Platform Build Tools'
+              inputs:
+                DefaultVersion: true
+
+            - task: PowerShell@2
+              displayName: 'Validate Prod deployment settings'
+              inputs:
+                pwsh: true
+                filePath: '$(toolingRoot)/scripts/New-DeploymentSettings.ps1'
+                arguments: >-
+                  -Environment Prod
+                  -SettingsPath "$(toolingRoot)/deployment-settings/prod.settings.json"
+                  -Validate
+
+            # A manual backup is the only rollback mechanism that recovers DATA
+            # as well as schema. Managed solution imports are not transactional
+            # across a data migration, so this runs before anything is touched.
+            - task: PowerPlatformBackupEnvironment@2
+              displayName: 'Backup production environment'
+              inputs:
+                authenticationType: 'PowerPlatformSPN'
+                PowerPlatformSPN: 'GrantFlow-Prod-ServiceConnection'
+                Environment: '$(ProdEnvironmentUrl)'
+                BackupLabel: 'pre-release-$(releaseVersion)'
+
+            - task: PowerPlatformExportSolution@2
+              displayName: 'Capture live managed solution (rollback artifact)'
+              inputs:
+                authenticationType: 'PowerPlatformSPN'
+                PowerPlatformSPN: 'GrantFlow-Prod-ServiceConnection'
+                Environment: '$(ProdEnvironmentUrl)'
+                SolutionName: '$(solutionName)'
+                SolutionOutputFile: '$(Build.ArtifactStagingDirectory)/rollback/GrantFlow.Core_managed.zip'
+                Managed: true
+                AsyncOperation: true
+                MaxAsyncWaitTime: '60'
+
+            - task: PublishPipelineArtifact@1
+              displayName: 'Publish Prod rollback artifact'
+              inputs:
+                targetPath: '$(Build.ArtifactStagingDirectory)/rollback'
+                artifact: 'rollback-prod-$(releaseVersion)'
+
+            # Functions go to a staging slot first. The swap at the end is the
+            # only instantaneous, zero-data-loss rollback in this whole pipeline.
+            - task: AzureFunctionApp@2
+              displayName: 'Deploy GrantFlow.Integrations to Prod staging slot'
+              inputs:
+                azureSubscription: 'GrantFlow-Azure-Prod'
+                appType: 'functionApp'
+                appName: '$(FunctionAppName)'
+                resourceGroupName: '$(FunctionAppResourceGroup)'
+                deployToSlotOrASE: true
+                slotName: 'staging'
+                package: '$(functionPackage)'
+                deploymentMethod: 'zipDeploy'
+
+            - task: PowerShell@2
+              displayName: 'Smoke: staging slot health before swap'
+              inputs:
+                pwsh: true
+                targetType: 'inline'
+                script: |
+                  $ErrorActionPreference = 'Stop'
+                  $url = '$(FunctionAppStagingBaseUrl)/api/health'
+                  $health = Invoke-RestMethod -Uri $url -TimeoutSec 120
+                  if ($health.status -ne 'healthy') {
+                      throw "Staging slot reported '$($health.status)'. Aborting before the swap; production is untouched."
+                  }
+                  if ($health.version -ne '$(releaseVersion)') {
+                      throw "Staging slot is running version '$($health.version)', expected '$(releaseVersion)'."
+                  }
+                  Write-Host 'Staging slot healthy and on the expected version. Safe to swap.'
+
+            - task: PowerPlatformImportSolution@2
+              displayName: 'Import GrantFlow.Core (managed, staged upgrade)'
+              inputs:
+                authenticationType: 'PowerPlatformSPN'
+                PowerPlatformSPN: 'GrantFlow-Prod-ServiceConnection'
+                Environment: '$(ProdEnvironmentUrl)'
+                SolutionInputFile: '$(managedSolutionZip)'
+                UseDeploymentSettingsFile: true
+                DeploymentSettingsFile: '$(toolingRoot)/deployment-settings/prod.settings.json'
+                PublishWorkflows: true
+                OverwriteUnmanagedCustomizations: true
+                StageAndUpgrade: true
+                AsyncOperation: true
+                MaxAsyncWaitTime: '180'
+
+            - task: PowerPlatformPublishCustomizations@2
+              displayName: 'Publish customisations'
+              inputs:
+                authenticationType: 'PowerPlatformSPN'
+                PowerPlatformSPN: 'GrantFlow-Prod-ServiceConnection'
+                Environment: '$(ProdEnvironmentUrl)'
+                MaxAsyncWaitTime: '60'
+
+            # Swap only after Dataverse is on the new version — the new function
+            # code assumes the new schema, so swapping first would break live
+            # traffic for the duration of the solution import.
+            - task: AzureAppServiceManage@0
+              displayName: 'Swap staging slot into production'
+              inputs:
+                azureSubscription: 'GrantFlow-Azure-Prod'
+                Action: 'Swap Slots'
+                WebAppName: '$(FunctionAppName)'
+                ResourceGroupName: '$(FunctionAppResourceGroup)'
+                SourceSlot: 'staging'
+                SwapWithProduction: true
+
+            - task: PowerShell@2
+              displayName: 'Smoke: production health + portal reachable'
+              inputs:
+                pwsh: true
+                targetType: 'inline'
+                script: |
+                  $ErrorActionPreference = 'Stop'
+
+                  $health = Invoke-RestMethod -Uri '$(FunctionAppBaseUrl)/api/health' -TimeoutSec 120
+                  if ($health.status -ne 'healthy' -or $health.version -ne '$(releaseVersion)') {
+                      throw "Production function app unhealthy or on the wrong version after swap: status '$($health.status)', version '$($health.version)'."
+                  }
+
+                  # Applicants hit the Power Pages portal, not the model-driven
+                  # app. If the portal is down the release has failed regardless
+                  # of what Dataverse reports.
+                  $portal = Invoke-WebRequest -Uri '$(PortalBaseUrl)' -TimeoutSec 60 -UseBasicParsing
+                  if ($portal.StatusCode -ne 200) {
+                      throw "Portal returned HTTP $($portal.StatusCode)."
+                  }
+
+                  Write-Host 'Production smoke tests passed for $(releaseVersion).'
+
+          on:
+            failure:
+              steps:
+              # Automatic partial rollback of the one thing that can be rolled
+              # back safely and instantly. Dataverse is left as-is deliberately:
+              # an automated solution rollback during an incident does more harm
+              # than a human decision made with the runbook open.
+              - task: AzureAppServiceManage@0
+                displayName: 'Auto-rollback: swap production slot back'
+                condition: succeededOrFailed()
+                inputs:
+                  azureSubscription: 'GrantFlow-Azure-Prod'
+                  Action: 'Swap Slots'
+                  WebAppName: '$(FunctionAppName)'
+                  ResourceGroupName: '$(FunctionAppResourceGroup)'
+                  SourceSlot: 'staging'
+                  SwapWithProduction: true
+
+              - task: PowerShell@2
+                displayName: 'Announce rollback state'
+                condition: succeededOrFailed()
+                inputs:
+                  pwsh: true
+                  targetType: 'inline'
+                  script: |
+                    Write-Host "##vso[task.logissue type=error]Production release $(releaseVersion) failed."
+                    Write-Host "##vso[task.logissue type=error]Function slot has been swapped back automatically."
+                    Write-Host "##vso[task.logissue type=error]Dataverse was NOT rolled back automatically. Open docs/runbooks/rollback.md and decide: forward-fix, previous managed import, or restore from backup 'pre-release-$(releaseVersion)'."
+
+# ===========================================================================
+# ROLLBACK PATH (run this pipeline manually with rollback = true)
+# ===========================================================================
+# Honest position: Dataverse managed solutions do not have a true rollback.
+# Importing an older managed version is an UPDATE — it reverts changed
+# components but leaves components that the newer version ADDED in place, and
+# it cannot restore data that a newer version transformed. The options, in the
+# order the runbook asks you to consider them:
+#
+#   1. FORWARD FIX (preferred, RTO ~1 build cycle)
+#      Hotfix branch off main → PR → CI → this pipeline. Use when the defect is
+#      contained and understood. Nothing below is reversible; this is.
+#
+#   2. FUNCTION SLOT SWAP (RTO < 2 min, no data loss)
+#      Only the Azure Functions regress. Correct when the failure is in an
+#      integration and Dataverse is fine. Runs automatically on stage failure.
+#
+#   3. PREVIOUS MANAGED SOLUTION IMPORT (RTO ~30-60 min, no data loss,
+#      INCOMPLETE revert)
+#      Uses the rollback artifact captured before the failed import. Reverts
+#      forms, views, plugin steps and flows. Does NOT delete newly added tables
+#      or columns. Acceptable when the regression is behavioural, not schema.
+#
+#   4. ENVIRONMENT RESTORE FROM BACKUP (RTO 1-4 h, DATA LOSS back to the
+#      backup point)
+#      The pre-release backup labelled 'pre-release-<version>'. Last resort.
+#      Requires the Business Owner's sign-off in writing because in-flight
+#      applications submitted since the backup are lost. Never run this without
+#      first exporting the affected records.
+#
+# Decision authority: Release Manager chooses 1-3; option 4 needs the Business
+# Owner. Both are named in build/README.md.
+# ===========================================================================
+
+- ${{ if eq(parameters.rollback, true) }}:
+  - stage: Rollback_Prod
+    displayName: 'ROLLBACK · production'
+    jobs:
+    - deployment: Rollback
+      displayName: 'Roll production back to ${{ parameters.rollbackToVersion }}'
+      environment: 'GrantFlow-Prod'
+      pool:
+        vmImage: 'windows-2022'
+      variables:
+      - group: 'GrantFlow-Prod'
+      timeoutInMinutes: 120
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+            - task: PowerShell@2
+              displayName: 'Guard: a real target version was supplied'
+              inputs:
+                pwsh: true
+                targetType: 'inline'
+                script: |
+                  $ErrorActionPreference = 'Stop'
+                  $target = '${{ parameters.rollbackToVersion }}'
+                  if ([string]::IsNullOrWhiteSpace($target) -or $target -eq 'none') {
+                      throw "rollbackToVersion was not supplied. Re-run and specify the exact version to restore (e.g. 1.4.26210.2)."
+                  }
+                  if ($target -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+                      throw "rollbackToVersion '$target' is not a four-part Dataverse version."
+                  }
+                  if ('${{ parameters.rollbackSourceRunId }}' -eq '0') {
+                      throw "rollbackSourceRunId was not supplied. It is the cd-release run id that deployed $target and captured the rollback artifact."
+                  }
+                  Write-Host "Rolling production back to $target using artifacts from cd-release run ${{ parameters.rollbackSourceRunId }}."
+
+            # The exact managed solution that was live before the failed
+            # release, captured by that release's own Prod stage. Rebuilding the
+            # old version from source is NOT equivalent: the environment may
+            # carry a hotfix that never reached main.
+            - task: DownloadPipelineArtifact@2
+              displayName: 'Download rollback artifact from run ${{ parameters.rollbackSourceRunId }}'
+              inputs:
+                buildType: 'specific'
+                project: '$(System.TeamProject)'
+                definition: '$(System.DefinitionId)'
+                buildVersionToDownload: 'specific'
+                pipelineId: '${{ parameters.rollbackSourceRunId }}'
+                artifactName: 'rollback-prod-${{ parameters.rollbackToVersion }}'
+                targetPath: '$(Pipeline.Workspace)/rollback'
+
+            # Deployment settings must be the ones that were valid for the
+            # version being restored, not today's.
+            - download: ci
+              artifact: 'tooling'
+
+            - task: PowerPlatformToolInstaller@2
+              displayName: 'Install Power Platform Build Tools'
+              inputs:
+                DefaultVersion: true
+
+            - task: PowerPlatformBackupEnvironment@2
+              displayName: 'Backup production before rolling back'
+              inputs:
+                authenticationType: 'PowerPlatformSPN'
+                PowerPlatformSPN: 'GrantFlow-Prod-ServiceConnection'
+                Environment: '$(ProdEnvironmentUrl)'
+                BackupLabel: 'pre-rollback-to-${{ parameters.rollbackToVersion }}'
+
+            - task: PowerPlatformImportSolution@2
+              displayName: 'Import previous managed solution (update, not upgrade)'
+              inputs:
+                authenticationType: 'PowerPlatformSPN'
+                PowerPlatformSPN: 'GrantFlow-Prod-ServiceConnection'
+                Environment: '$(ProdEnvironmentUrl)'
+                SolutionInputFile: '$(Pipeline.Workspace)/rollback/GrantFlow.Core_managed.zip'
+                UseDeploymentSettingsFile: true
+                DeploymentSettingsFile: '$(toolingRoot)/deployment-settings/prod.settings.json'
+                PublishWorkflows: true
+                OverwriteUnmanagedCustomizations: true
+                # Deliberately NOT StageAndUpgrade. An upgrade to an older
+                # version would delete components the newer version added while
+                # records still reference them.
+                StageAndUpgrade: false
+                AsyncOperation: true
+                MaxAsyncWaitTime: '180'
+
+            - task: PowerPlatformPublishCustomizations@2
+              displayName: 'Publish customisations'
+              inputs:
+                authenticationType: 'PowerPlatformSPN'
+                PowerPlatformSPN: 'GrantFlow-Prod-ServiceConnection'
+                Environment: '$(ProdEnvironmentUrl)'
+                MaxAsyncWaitTime: '60'
+
+            - task: PowerShell@2
+              displayName: 'Post-rollback verification and residue warning'
+              inputs:
+                pwsh: true
+                targetType: 'inline'
+                script: |
+                  $ErrorActionPreference = 'Stop'
+                  $health = Invoke-RestMethod -Uri '$(FunctionAppBaseUrl)/api/health' -TimeoutSec 120
+                  if ($health.status -ne 'healthy') {
+                      throw "Production function app reported '$($health.status)' after rollback."
+                  }
+                  Write-Host "##vso[task.logissue type=warning]Rollback to ${{ parameters.rollbackToVersion }} completed as a solution UPDATE."
+                  Write-Host "##vso[task.logissue type=warning]Components added by the failed release remain in the environment. Raise a cleanup work item before the next release."

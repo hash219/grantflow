@@ -1,0 +1,267 @@
+# =============================================================================
+# GrantFlow — Pull Request validation
+# =============================================================================
+# Runs on every PR into main. This pipeline is the written-down version of
+# "what cannot merge". Everything here is a gate the team agreed to in the
+# Definition of Done (docs/team/definition-of-done.md); nothing here is
+# advisory. A gate that only warns is a gate that is already dead.
+#
+# Target: under 12 minutes end to end. Trunk-based development only works if
+# validation is fast enough that people actually merge small changes daily.
+# The stages below are deliberately parallel — none of them depend on each
+# other's output.
+#
+# NOTE ON TRIGGERS: if this repository lives in Azure Repos, the `pr:` block
+# below is ignored by the service and PR validation must be wired through a
+# branch policy on main (Build Validation). It is kept here because it is
+# honoured for GitHub-hosted repositories and because it documents intent.
+# =============================================================================
+
+name: 'PR-$(Date:yyyyMMdd)-$(Rev:rr)'
+
+trigger: none          # CI on main is ci-build.yml; this pipeline is PR-only.
+
+pr:
+  branches:
+    include:
+    - main
+  paths:
+    exclude:
+    - 'docs/**'
+    - '**/*.md'
+    - 'LICENSE'
+
+pool:
+  vmImage: 'windows-2022'
+
+variables:
+- group: 'GrantFlow-Common'         # DevEnvironmentUrl, tenant ids, geo
+- name: buildConfiguration
+  value: 'Release'
+- name: solutionName
+  value: 'GrantFlow.Core'
+- name: solutionSourceFolder
+  value: 'src/solutions/GrantFlow.Core'
+- name: pcfPath
+  value: 'src/pcf/merit-score-matrix'
+- name: accessibilityPath
+  value: 'tests/accessibility'
+- name: coverageThreshold
+  value: 80
+
+stages:
+
+# ---------------------------------------------------------------------------
+# 1. Code — compiles, is formatted to the standard, is tested, is covered.
+# ---------------------------------------------------------------------------
+- stage: Code
+  displayName: '1 · Build, test, style'
+  dependsOn: []
+  jobs:
+  - job: DotNet
+    displayName: '.NET build + unit tests + coverage'
+    timeoutInMinutes: 20
+    steps:
+    - template: templates/dotnet-build.yml
+      parameters:
+        buildConfiguration: $(buildConfiguration)
+        runFormatCheck: true
+        runTests: true
+        coverageThreshold: $(coverageThreshold)
+        publishBinaries: false
+        informationalVersion: 'pr-$(System.PullRequest.PullRequestId)+$(Build.SourceVersion)'
+
+# ---------------------------------------------------------------------------
+# 2. PCF control — the reviewer-facing scoring grid. It duplicates domain
+#    scoring maths in TypeScript for responsiveness, so its own test suite is
+#    the only thing standing between a reviewer and a wrong number on screen.
+# ---------------------------------------------------------------------------
+- stage: Pcf
+  displayName: '2 · PCF control'
+  dependsOn: []
+  jobs:
+  - job: MeritScoreMatrix
+    displayName: 'merit-score-matrix: lint, typecheck, test, build'
+    timeoutInMinutes: 15
+    pool:
+      vmImage: 'ubuntu-latest'      # No net462 here; Linux agents are cheaper and faster.
+    steps:
+    - task: NodeTool@0
+      displayName: 'Install Node 20 LTS'
+      inputs:
+        versionSpec: '20.x'
+
+    - task: Cache@2
+      displayName: 'Restore npm cache'
+      inputs:
+        key: 'npm | "$(Agent.OS)" | $(pcfPath)/package-lock.json'
+        restoreKeys: |
+          npm | "$(Agent.OS)"
+        path: '$(Pipeline.Workspace)/.npm'
+
+    # `npm ci` not `npm install`: the lock file is the contract. An install that
+    # silently resolves a different tree makes the build unreproducible.
+    - script: npm ci --cache $(Pipeline.Workspace)/.npm --prefer-offline
+      displayName: 'npm ci'
+      workingDirectory: '$(pcfPath)'
+
+    - script: npm run lint
+      displayName: 'ESLint'
+      workingDirectory: '$(pcfPath)'
+
+    # Separate from lint on purpose: `tsc --noEmit` catches the class of bug
+    # (nullable control context, wrong manifest property type) that ESLint does
+    # not, and pcf-scripts will happily bundle a control that does not typecheck.
+    - script: npm run typecheck
+      displayName: 'TypeScript typecheck (tsc --noEmit)'
+      workingDirectory: '$(pcfPath)'
+
+    - script: npm test -- --ci --reporters=default --reporters=jest-junit
+      displayName: 'Jest unit + property tests'
+      workingDirectory: '$(pcfPath)'
+      env:
+        JEST_JUNIT_OUTPUT_DIR: '$(Agent.TempDirectory)/pcf-test-results'
+        JEST_JUNIT_OUTPUT_NAME: 'pcf-junit.xml'
+
+    - task: PublishTestResults@2
+      displayName: 'Publish PCF test results'
+      condition: succeededOrFailed()
+      inputs:
+        testResultsFormat: 'JUnit'
+        testResultsFiles: '$(Agent.TempDirectory)/pcf-test-results/*.xml'
+        testRunTitle: 'merit-score-matrix'
+        failTaskOnFailedTests: true
+
+    # A control that fails to bundle cannot be packed into the solution, so
+    # prove the production build works before the solution stage needs it.
+    - script: npm run build -- --buildMode production
+      displayName: 'Production bundle'
+      workingDirectory: '$(pcfPath)'
+
+# ---------------------------------------------------------------------------
+# 3. Solution — packs from source and runs Power Platform Solution Checker.
+#    This is what catches the platform-specific defects no C# compiler can:
+#    unsupported client APIs, sandbox-hostile plugin registrations, missing
+#    indexes, deprecated web resource patterns.
+# ---------------------------------------------------------------------------
+- stage: Solution
+  displayName: '3 · Solution pack + checker'
+  dependsOn: []
+  jobs:
+  - job: PackAndCheck
+    displayName: 'Pack unmanaged + Solution Checker (fail on High)'
+    timeoutInMinutes: 20
+    steps:
+    - template: templates/solution-package.yml
+      parameters:
+        solutionName: $(solutionName)
+        solutionSourceFolder: $(solutionSourceFolder)
+        solutionType: 'Unmanaged'   # PR only needs a checkable artifact, not a shippable one.
+        runChecker: true
+        checkerErrorLevel: 'HighIssueCount'
+        checkerErrorThreshold: 0
+        publishArtifact: false      # PR artifacts are noise; CI publishes the real ones.
+
+# ---------------------------------------------------------------------------
+# 4. Accessibility — WCAG 2.1 AA. The Standard on Web Accessibility is not a
+#    late-stage review activity; a colour-contrast or missing-label regression
+#    costs minutes to fix here and weeks to fix after a portal release.
+#    This is a smoke test against the PCF harness and statically rendered
+#    Power Pages templates. Full authenticated portal journeys are scanned
+#    post-deployment in cd-release.yml (Test stage).
+# ---------------------------------------------------------------------------
+- stage: Accessibility
+  displayName: '4 · Accessibility (axe / WCAG 2.1 AA)'
+  dependsOn: []
+  jobs:
+  - job: AxeSmoke
+    displayName: 'Playwright + axe-core smoke scan'
+    timeoutInMinutes: 15
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - task: NodeTool@0
+      displayName: 'Install Node 20 LTS'
+      inputs:
+        versionSpec: '20.x'
+
+    - task: Cache@2
+      displayName: 'Restore npm cache'
+      inputs:
+        key: 'npm-a11y | "$(Agent.OS)" | $(accessibilityPath)/package-lock.json'
+        path: '$(Pipeline.Workspace)/.npm-a11y'
+
+    - script: npm ci --cache $(Pipeline.Workspace)/.npm-a11y --prefer-offline
+      displayName: 'npm ci'
+      workingDirectory: '$(accessibilityPath)'
+
+    - script: npx playwright install --with-deps chromium
+      displayName: 'Install Chromium'
+      workingDirectory: '$(accessibilityPath)'
+
+    # Serious + critical axe violations fail the build. Moderate and minor are
+    # reported and triaged — failing on every axe rule produces a pipeline
+    # everyone learns to ignore, which is worse than no pipeline.
+    - script: npm run test:a11y -- --reporter=junit
+      displayName: 'axe scan (serious + critical fail the build)'
+      workingDirectory: '$(accessibilityPath)'
+      env:
+        AXE_FAIL_ON: 'serious,critical'
+        AXE_TARGET: 'harness'
+        PLAYWRIGHT_JUNIT_OUTPUT_NAME: '$(Agent.TempDirectory)/a11y-results/a11y-junit.xml'
+
+    - task: PublishTestResults@2
+      displayName: 'Publish accessibility results'
+      condition: succeededOrFailed()
+      inputs:
+        testResultsFormat: 'JUnit'
+        testResultsFiles: '$(Agent.TempDirectory)/a11y-results/*.xml'
+        testRunTitle: 'Accessibility (WCAG 2.1 AA)'
+        failTaskOnFailedTests: true
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish axe report'
+      condition: succeededOrFailed()
+      inputs:
+        targetPath: '$(accessibilityPath)/playwright-report'
+        artifact: 'accessibility-report'
+
+# ---------------------------------------------------------------------------
+# 5. Official languages — no user-facing string ships English-only.
+#    Bilingual delivery fails when French is a translation pass at the end.
+#    This gate makes the missing French value a build failure at the moment
+#    the English one is written, which is the only point at which it is cheap.
+# ---------------------------------------------------------------------------
+- stage: OfficialLanguages
+  displayName: '5 · Bilingual completeness'
+  dependsOn: []
+  jobs:
+  - job: FrenchCompleteness
+    displayName: 'Every user-facing string has a French value'
+    timeoutInMinutes: 10
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - task: PowerShell@2
+      displayName: 'Test-FrenchCompleteness.ps1'
+      inputs:
+        pwsh: true
+        filePath: 'build/scripts/Test-FrenchCompleteness.ps1'
+        arguments: >-
+          -RepositoryRoot "$(Build.SourcesDirectory)"
+          -ReportPath "$(Build.ArtifactStagingDirectory)/french-completeness.md"
+        failOnStderr: false
+
+    # Surfaced on the build summary tab so the author sees the exact missing
+    # keys without opening logs.
+    - task: PowerShell@2
+      displayName: 'Attach report to build summary'
+      condition: succeededOrFailed()
+      inputs:
+        pwsh: true
+        targetType: 'inline'
+        script: |
+          $report = "$(Build.ArtifactStagingDirectory)/french-completeness.md"
+          if (Test-Path $report) {
+              Write-Host "##vso[task.uploadsummary]$report"
+          }
